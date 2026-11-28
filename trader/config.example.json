@@ -22,6 +22,7 @@
   "allow_options": false,
   "allow_margin": false,
   "allow_short": false,
-  "pdt_guard": false,
+  "pdt_guard": true,
+  "trading_mode": "swing",
   "sec_user_agent": "Your Name you@example.com"
 }

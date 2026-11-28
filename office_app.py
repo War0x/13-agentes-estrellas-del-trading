@@ -151,20 +151,62 @@ def fetch_alpaca_positions(key=None, secret=None):
     return []
 
 
-def execute_alpaca_order(symbol, qty, side="buy", key=None, secret=None):
-    """Envía una orden de mercado a Alpaca Paper Trading."""
+def can_execute_pdt_safe(account_info, cfg):
+    """Evalua modo Swing vs Day para evitar bloqueo FINRA PDT / T+1 en cuentas menores a $25k."""
+    budget = float((cfg or {}).get("budget", 100.0))
+    equity = float((account_info or {}).get("equity", (account_info or {}).get("portfolio_value", budget)))
+    daytrade_count = int((account_info or {}).get("daytrade_count", 0))
+    mode = str((cfg or {}).get("trading_mode", "swing" if equity < 25000.0 else "day")).lower()
+    if mode == "day" and (cfg or {}).get("pdt_guard", False) and equity < 25000.0 and daytrade_count >= 3:
+        return False, mode, equity, daytrade_count, f"Bloqueo PDT: {daytrade_count} day trades en 5d con equity ${equity:.2f} (<$25k)"
+    return True, mode, equity, daytrade_count, "OK"
+
+
+def should_allow_same_day_take_profit(trading_mode, equity, daytrade_count, hit_stop, opened_today=True):
+    """En modo Swing (<$25k), prioriza Stop Loss inmediato y evita take-profit intradia si arriesga PDT/T+1."""
+    if hit_stop:
+        return True, "stop_loss_priority"
+    if str(trading_mode).lower() == "swing" and opened_today and float(equity) < 25000.0 and int(daytrade_count) >= 2:
+        return False, "Modo Swing: manteniendo Take-Profit overnight para evitar consumo PDT/T+1"
+    return True, "allowed"
+
+
+def execute_alpaca_order(symbol, qty, side="buy", key=None, secret=None, stop_price=None, take_profit=None):
+    """Envia orden a Alpaca Paper Trading; usa order_class='bracket' nativa cuando qty es entero y hay SL/TP."""
     key, secret = _resolve_alpaca_creds(key, secret)
 
     if not key or not secret:
         return False, "Faltan credenciales de Alpaca"
 
-    order_data = {
-        "symbol": symbol.upper(),
-        "qty": str(qty),
-        "side": side.lower(),
-        "type": "market",
-        "time_in_force": "day"
-    }
+    qty_f = float(qty)
+    is_whole_qty = qty_f >= 1.0 and abs(qty_f - round(qty_f)) < 1e-6
+    valid_bracket = (
+        side.lower() == "buy"
+        and stop_price is not None
+        and take_profit is not None
+        and float(stop_price) > 0
+        and float(take_profit) > float(stop_price)
+    )
+
+    if is_whole_qty and valid_bracket:
+        order_data = {
+            "symbol": symbol.upper(),
+            "qty": str(int(round(qty_f))),
+            "side": side.lower(),
+            "type": "market",
+            "time_in_force": "gtc",
+            "order_class": "bracket",
+            "take_profit": {"limit_price": str(round(float(take_profit), 2))},
+            "stop_loss": {"stop_price": str(round(float(stop_price), 2))},
+        }
+    else:
+        order_data = {
+            "symbol": symbol.upper(),
+            "qty": str(qty),
+            "side": side.lower(),
+            "type": "market",
+            "time_in_force": "day",
+        }
     try:
         data = get_http_client().post_json(
             "https://paper-api.alpaca.markets/v2/orders",
@@ -422,7 +464,9 @@ class AutonomousTradingEngine:
             write_json_safe(os.path.join(TRADER_DIR, "portfolio.json"), portfolio)
             self.sync_db_from_json()
 
-            # 3. Monitoreo de posiciones abiertas y auto-flatten
+            pdt_ok, trading_mode, equity_val, daytrade_cnt, pdt_msg = can_execute_pdt_safe(account_info, cfg)
+
+            # 3. Monitoreo de posiciones abiertas y auto-flatten (Swing guarda TP overnight para evitar PDT/T+1)
             plan = read_json_safe(os.path.join(TRADER_DIR, "plan.json")) or {}
             stop_price = float(plan.get("stop", 0)) if plan else 0.0
             target_price = float(plan.get("target", 0)) if plan else 0.0
@@ -448,6 +492,13 @@ class AutonomousTradingEngine:
                             continue
 
                         if target_price > 0 and curr_p >= target_price:
+                            opened_today = (str(plan.get("date", "")) == time.strftime("%Y-%m-%d", time.gmtime()))
+                            allow_tp, tp_reason = should_allow_same_day_take_profit(
+                                trading_mode, equity_val, daytrade_cnt, hit_stop=False, opened_today=opened_today
+                            )
+                            if not allow_tp:
+                                self.log("@alerts", f"🛡️ [SWING HOLD] {sym} alcanzó Target ${target_price:.2f} hoy, pero {tp_reason}.", "info")
+                                continue
                             self.log("@alerts", f"🎯 [TAKE PROFIT HIT] {sym} cotiza a ${curr_p:.2f} >= Target ${target_price:.2f}. Asegurando ganancia...", "success")
                             ok, out = close_alpaca_position(sym, key, secret)
                             if ok:
@@ -463,6 +514,10 @@ class AutonomousTradingEngine:
             if len(alpaca_positions) >= max_positions:
                 pos = alpaca_positions[0]
                 self.status_message = f"OPERANDO POSICIÓN: {pos['symbol']} en cartera ({pos['qty']} acc @ ${pos['entry_price']})"
+                return
+
+            if not pdt_ok:
+                self.log("@risk", pdt_msg, "warning")
                 return
 
             # 5. Escaneo del mercado con trader-scanner
@@ -519,13 +574,22 @@ class AutonomousTradingEngine:
             overall_risk = evaluate_risk_doc(risk_doc)
 
             if overall_risk == "PASS" and is_triggered:
-                self.log("@risk", f"Auditoría de 10 reglas aprobada (PASS) para {candidate}. Orden autorizada.", "success")
+                self.log("@risk", f"Auditoría de 10 reglas aprobada (PASS) para {candidate}. Orden autorizada ({trading_mode.upper()}).", "success")
                 self.log("@broker", f"🚀 Ejecutando compra en Alpaca Paper Trading para {candidate} ({order_qty} acc)...", "warning")
-                ok, out = execute_alpaca_order(candidate, order_qty, side="buy", key=key, secret=secret)
+                ok, out = execute_alpaca_order(
+                    candidate,
+                    order_qty,
+                    side="buy",
+                    key=key,
+                    secret=secret,
+                    stop_price=stop_p,
+                    take_profit=target_p,
+                )
                 if ok:
                     run_agent_script("reporter")
                     self.sync_db_from_json()
-                    self.log("@broker", f"✅ Orden ejecutada con éxito en Alpaca para {candidate}. Protegida con Stop ${stop_p:.2f} y Target ${target_p:.2f}.", "success")
+                    prot_mode = "BRACKET NATIVA (Alpaca)" if isinstance(out, dict) and out.get("order_class") == "bracket" else "MARKET + @alerts local (fraccional)"
+                    self.log("@broker", f"✅ Orden ejecutada en Alpaca para {candidate} [{prot_mode}]. Stop ${stop_p:.2f} / Target ${target_p:.2f}.", "success")
                 else:
                     self.log("@broker", f"⚠️ Error al enviar orden a Alpaca: {out}", "danger")
             else:

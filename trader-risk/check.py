@@ -73,7 +73,7 @@ DEFAULTS = {
     "max_orders_per_day": 10, "min_reward_risk": 1.0, "require_stop": True,
     "no_entries_before": "09:45", "no_entries_after": "15:30", "flat_by": "15:55",
     "paper": True, "blocked": [], "allow_options": False, "allow_margin": False, "allow_short": False,
-    "pdt_guard": False,
+    "pdt_guard": False, "trading_mode": "day",
 }
 ALPACA_FIELDS = ("symbol", "side", "qty", "notional", "type", "time_in_force", "limit_price",
                  "stop_price", "trail_price", "trail_percent", "extended_hours", "client_order_id",
@@ -347,10 +347,11 @@ def placed_today(state, today):
     return out
 
 
-def day_trades(state, today):
+def day_trades(state, today, swing_mode=False):
     """Day trades in the last 5 business days: a (day, symbol) with both a buy
-    and a sell placed or filled that day. An entry placed today counts too: it
-    is meant to be flat by the close. Returns (count, sorted list of "day SYM")."""
+    and a sell placed or filled that day. In day mode an entry placed today counts
+    too (meant to be flat by the close); in swing mode only real same-day round trips
+    count. Returns (count, sorted list of "day SYM")."""
     days = set(business_days(datetime.date.fromisoformat(today)))
     sides = {}
     for rec in (state or {}).get("orders", []):
@@ -361,10 +362,10 @@ def day_trades(state, today):
             continue
         key = (d, str(rec.get("symbol", "")).upper())
         sides.setdefault(key, set()).add(str(rec.get("side", "")).lower())
-        if d == today and rec.get("status") == "placed" and rec_is_entry(rec):
+        if not swing_mode and d == today and rec.get("status") == "placed" and rec_is_entry(rec):
             sides[key].add("pending")
     hits = sorted("%s %s" % k for k, s in sides.items()
-                  if ("buy" in s and "sell" in s) or (k[0] == today and "pending" in s))
+                  if ("buy" in s and "sell" in s) or (not swing_mode and k[0] == today and "pending" in s))
     return len(hits), hits
 
 
@@ -396,7 +397,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             loss_today += ml
     placed_keys = {(str(r.get("symbol", "")).upper(), r.get("side")) for r in done_today}
     win_reasons, win_warns = window_check(now_et, c)
-    pdt_n, pdt_list = day_trades(state, today) if c.get("pdt_guard") else (0, [])
+    is_swing = str(c.get("trading_mode", "day")).lower() == "swing" or bool(c.get("allow_overnight"))
+    pdt_n, pdt_list = day_trades(state, today, swing_mode=is_swing) if c.get("pdt_guard") else (0, [])
     seen = set()
     results = []
     batch_entries, batch_loss = 0, 0.0

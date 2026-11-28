@@ -183,6 +183,49 @@ class TestDaytraderPhase1Security(unittest.TestCase):
             res_offline = day_office.fetch_stock_tickers(["AAPL", "NVDA"])
             self.assertEqual(res_offline, [])
 
+    def test_alpaca_bracket_whole_vs_fractional_qty(self):
+        from unittest.mock import MagicMock, patch
+
+        fake_client = MagicMock()
+        fake_client.post_json.return_value = {"id": "ord-1", "order_class": "bracket"}
+
+        with patch.object(day_office, "get_http_client", return_value=fake_client):
+            ok_whole, data_whole = day_office.execute_alpaca_order(
+                "AAL", 3, side="buy", key="k", secret="s", stop_price=12.0, take_profit=14.0
+            )
+            self.assertTrue(ok_whole)
+            whole_payload = fake_client.post_json.call_args[1]["payload"]
+            self.assertEqual(whole_payload.get("order_class"), "bracket")
+            self.assertEqual(whole_payload.get("time_in_force"), "gtc")
+            self.assertEqual(whole_payload.get("qty"), "3")
+            self.assertEqual(whole_payload["take_profit"], {"limit_price": "14.0"})
+            self.assertEqual(whole_payload["stop_loss"], {"stop_price": "12.0"})
+
+            fake_client.reset_mock()
+            ok_frac, _ = day_office.execute_alpaca_order(
+                "NVDA", 0.45, side="buy", key="k", secret="s", stop_price=120.0, take_profit=140.0
+            )
+            self.assertTrue(ok_frac)
+            frac_payload = fake_client.post_json.call_args[1]["payload"]
+            self.assertNotIn("order_class", frac_payload)
+            self.assertEqual(frac_payload.get("time_in_force"), "day")
+            self.assertEqual(frac_payload.get("qty"), "0.45")
+
+    def test_swing_mode_pdt_and_same_day_take_profit_guard(self):
+        ok_sw, mode, _, _, _ = day_office.can_execute_pdt_safe({"equity": 100.0, "daytrade_count": 3}, {"trading_mode": "swing", "pdt_guard": True})
+        self.assertTrue(ok_sw)
+        self.assertEqual(mode, "swing")
+
+        ok_day, _, _, _, msg = day_office.can_execute_pdt_safe({"equity": 100.0, "daytrade_count": 3}, {"trading_mode": "day", "pdt_guard": True})
+        self.assertFalse(ok_day)
+        self.assertIn("PDT", msg)
+
+        allow_sl, _ = day_office.should_allow_same_day_take_profit("swing", 100.0, 3, hit_stop=True, opened_today=True)
+        self.assertTrue(allow_sl)
+
+        allow_tp, _ = day_office.should_allow_same_day_take_profit("swing", 100.0, 2, hit_stop=False, opened_today=True)
+        self.assertFalse(allow_tp)
+
 
 if __name__ == "__main__":
     unittest.main()

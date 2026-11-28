@@ -268,6 +268,19 @@ class DayTradeChecks(unittest.TestCase):
         buy_only = {"orders": [placed("AMD", day="2026-10-15"), placed("NVDA", day="2026-10-16")]}
         self.assertEqual(check.day_trades(buy_only, TODAY)[0], 0)
 
+    def test_swing_mode_pdt_guard(self):
+        def trade(day):
+            return [placed("X" + day[-2:], day=day), placed("X" + day[-2:], side="sell", day=day, kind="exit",
+                                                            status="filled", max_loss=None)]
+        pending = {"orders": trade("2026-10-14") + trade("2026-10-15") + [placed("AMD")]}
+        # In swing mode, today's open entry without a sell does not count as a completed day trade
+        res_swing = check.check([tsla()], cfg(pdt_guard=True, trading_mode="swing"), state=pending, now=at(NOW))
+        self.assertEqual(verdicts(res_swing), ["PASS"])
+        # Three actual same-day round trips still block even in swing mode
+        three_rt = {"orders": trade("2026-10-13") + trade("2026-10-14") + trade("2026-10-15")}
+        res_blocked = check.check([tsla()], cfg(pdt_guard=True, trading_mode="swing"), state=three_rt, now=at(NOW))
+        self.assertIn("pdt: 3 day trades in the last 5 business days", reasons(res_blocked))
+
     def test_a_short_entry_when_allowed(self):
         short = {"symbol": "TSLA", "side": "sell", "qty": "8", "type": "market", "time_in_force": "day",
                  "order_class": "bracket", "take_profit_limit_price": "358.32", "stop_loss_stop_price": "370.04",
