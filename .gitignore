@@ -7,6 +7,13 @@ Thumbs.db
 
 # Alpaca & Private Credentials
 trader/config.json
+trader/*.env
 trader/state/broker_archive_*.json
 trader/state/ptr-pdfs/
 .env
+
+# SQLite runtime artifacts
+*.db
+*.db-wal
+*.db-shm
+trader/*.db*

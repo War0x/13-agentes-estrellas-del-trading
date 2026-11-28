@@ -88,18 +88,6 @@
     .btn-excel:hover { background: #0b5c30; transform: translateY(-1px); }
     .btn-action { background: #0284c7; color: #fff; box-shadow: 0 4px 12px rgba(2, 132, 199, 0.3); }
     .btn-action:hover { background: #0369a1; transform: translateY(-1px); }
-    .btn-refresh { 
-      background: #1e293b; 
-      color: #f8fafc; 
-      border: 1px solid #334155; 
-      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4); 
-    }
-    .btn-refresh:hover { 
-      background: #334155; 
-      border-color: #f59e0b; 
-      color: #fbbf24; 
-      transform: translateY(-1px); 
-    }
     .refresh-icon { display: inline-block; transition: transform 0.3s ease; }
     .spinning { animation: spin 0.7s linear infinite; }
     @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
@@ -1264,9 +1252,18 @@
         .replace(/'/g, "&#039;");
     }
 
+    function getCsrfHeaders() {
+      const meta = document.querySelector('meta[name="csrf-token"]');
+      const headers = { "Content-Type": "application/json" };
+      if (meta && meta.content) {
+        headers["X-CSRF-Token"] = meta.content;
+      }
+      return headers;
+    }
+
     // CONTROL DEL MOTOR AUTÓNOMO
     function toggleAutonomous() {
-      fetch("/api/toggle-autonomous", { method: "POST" })
+      fetch("/api/toggle-autonomous", { method: "POST", headers: getCsrfHeaders(), body: "{}" })
         .then(r => r.json())
         .then(data => {
           updateAutonomousButton(data.autonomous);
@@ -1582,21 +1579,22 @@
     }
 
     function openExcel() {
-      fetch("/api/open-excel", { method: "POST" })
+      fetch("/api/open-excel", { method: "POST", headers: getCsrfHeaders(), body: "{}" })
         .then(r => r.json())
         .then(data => alert(data.msg))
         .catch(e => alert("Abriendo Excel..."));
     }
 
-    function runScanner() {
-      fetch("/api/run-scanner", { method: "POST" })
-        .then(r => r.json())
-        .then(data => alert("Escaneo rápido lanzado en segundo plano..."));
-    }
-
     function triggerAgentRun() {
       if (currentAgent) {
-        alert(`Comando ejecutado para ${currentAgent.name} (${currentAgent.tag})`);
+        fetch("/api/run-agent", {
+          method: "POST",
+          headers: getCsrfHeaders(),
+          body: JSON.stringify({ agent: currentAgent.id })
+        })
+          .then(r => r.json())
+          .then(data => showToast(data.msg || `Comando ejecutado para ${currentAgent.name}`))
+          .catch(() => showToast(`⚠️ Error ejecutando ${currentAgent.name}`));
       }
     }
 

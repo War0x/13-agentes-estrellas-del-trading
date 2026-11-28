@@ -7,27 +7,37 @@ Proporciona servidor HTTP local, API REST en tiempo real, conexión a la API ofi
 y motor de trading autónomo en segundo plano (Zero-Mock Policy).
 """
 
-import os
-import sys
+import hmac
 import json
-import time
+import os
+import secrets
 import subprocess
+import sys
 import threading
-import urllib.request
+import time
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import urllib.request
 import webbrowser
+from http.server import HTTPServer, BaseHTTPRequestHandler
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 EXCEL_PATH = os.path.join(TRADER_DIR, "Resumen_Ejecutivo_Trading.xlsx")
 PORT = 8765
+SESSION_CSRF_TOKEN = secrets.token_hex(24)
+ALLOWED_AGENTS = {
+    "scanner", "pelosi", "news", "analyst", "entry", "exit",
+    "timemachine", "budget", "risk", "broker", "alerts", "reporter",
+}
+
+from trader.db import TradingDB
 
 # Cache para cotizaciones bursátiles de Yahoo Finance / Stooq
 _TICKER_CACHE = {"timestamp": 0, "data": []}
 _CACHE_TTL = 10.0  # segundos
 
 DEFAULT_SYMBOLS = ["AAPL", "NVDA", "TSLA", "META", "MSFT", "AMZN", "GOOGL", "AAL", "SPY", "QQQ"]
+
 
 def read_json_safe(path):
     """Lee un archivo JSON de forma segura sin lanzar excepciones."""
@@ -38,6 +48,48 @@ def read_json_safe(path):
         except Exception:
             return None
     return None
+
+
+def load_runtime_config():
+    """Carga config.json y prioriza credenciales desde variables de entorno."""
+    cfg = read_json_safe(os.path.join(TRADER_DIR, "config.json")) or {}
+    env_key = os.environ.get("ALPACA_KEY_ID") or os.environ.get("APCA_API_KEY_ID")
+    env_secret = os.environ.get("ALPACA_SECRET_KEY") or os.environ.get("APCA_API_SECRET_KEY")
+    if env_key:
+        cfg["alpaca_key_id"] = env_key.strip()
+    if env_secret:
+        cfg["alpaca_secret_key"] = env_secret.strip()
+    return cfg
+
+
+def _resolve_alpaca_creds(key=None, secret=None):
+    """Resuelve credenciales de Alpaca desde argumentos, entorno o config.json."""
+    if not key or not secret:
+        cfg = load_runtime_config()
+        key = key or cfg.get("alpaca_key_id")
+        secret = secret or cfg.get("alpaca_secret_key")
+    return key, secret
+
+
+def evaluate_entry_triggered(entry):
+    """Evalúa el contrato unificado de entrada (status == 'triggered' o legado is_triggered)."""
+    if not isinstance(entry, dict):
+        return False
+    return (str(entry.get("status", "")).lower() == "triggered") or bool(entry.get("is_triggered", False))
+
+
+def evaluate_risk_doc(risk_doc):
+    """Evalúa de forma fail-closed el reporte generado por trader-risk/check.py."""
+    if not isinstance(risk_doc, dict) or not risk_doc:
+        return "BLOCK"
+    if "overall" in risk_doc:
+        return "PASS" if str(risk_doc.get("overall", "")).upper() == "PASS" else "BLOCK"
+    try:
+        block_count = int(risk_doc.get("block", 1))
+        pass_count = int(risk_doc.get("pass", 0))
+    except (TypeError, ValueError):
+        return "BLOCK"
+    return "PASS" if (block_count == 0 and pass_count > 0) else "BLOCK"
 
 def write_json_safe(path, data):
     """Escribe un archivo JSON de forma atómica y segura."""
@@ -52,10 +104,7 @@ def write_json_safe(path, data):
 
 def check_alpaca_connectivity(key=None, secret=None):
     """Verifica la conectividad real con los servidores de Alpaca Paper Trading."""
-    if not key or not secret:
-        cfg = read_json_safe(os.path.join(TRADER_DIR, "config.json")) or {}
-        key = cfg.get("alpaca_key_id")
-        secret = cfg.get("alpaca_secret_key")
+    key, secret = _resolve_alpaca_creds(key, secret)
     
     if not key or not secret or key.startswith("YOUR_"):
         return False, None
@@ -75,10 +124,7 @@ def check_alpaca_connectivity(key=None, secret=None):
 
 def fetch_alpaca_positions(key=None, secret=None):
     """Consulta las posiciones abiertas en vivo directamente desde Alpaca API."""
-    if not key or not secret:
-        cfg = read_json_safe(os.path.join(TRADER_DIR, "config.json")) or {}
-        key = cfg.get("alpaca_key_id")
-        secret = cfg.get("alpaca_secret_key")
+    key, secret = _resolve_alpaca_creds(key, secret)
     
     if not key or not secret:
         return []
@@ -117,10 +163,7 @@ def fetch_alpaca_positions(key=None, secret=None):
 
 def execute_alpaca_order(symbol, qty, side="buy", key=None, secret=None):
     """Envía una orden de mercado a Alpaca Paper Trading."""
-    if not key or not secret:
-        cfg = read_json_safe(os.path.join(TRADER_DIR, "config.json")) or {}
-        key = cfg.get("alpaca_key_id")
-        secret = cfg.get("alpaca_secret_key")
+    key, secret = _resolve_alpaca_creds(key, secret)
 
     if not key or not secret:
         return False, "Faltan credenciales de Alpaca"
@@ -152,10 +195,7 @@ def execute_alpaca_order(symbol, qty, side="buy", key=None, secret=None):
 
 def close_alpaca_position(symbol, key=None, secret=None):
     """Cierra / liquida una posición abierta inmediatamente en Alpaca Paper."""
-    if not key or not secret:
-        cfg = read_json_safe(os.path.join(TRADER_DIR, "config.json")) or {}
-        key = cfg.get("alpaca_key_id")
-        secret = cfg.get("alpaca_secret_key")
+    key, secret = _resolve_alpaca_creds(key, secret)
 
     if not key or not secret:
         return False, "Faltan credenciales de Alpaca"
@@ -278,7 +318,22 @@ class AutonomousTradingEngine:
         self.logs = []
         self._lock = threading.Lock()
         self._thread = None
+        self.db = TradingDB(os.path.join(TRADER_DIR, "trading.db"))
+        self.sync_db_from_json()
         self._seed_initial_logs()
+
+    def sync_db_from_json(self):
+        """Ingesta unidireccional e idempotente de archivos JSON autoritativos hacia SQLite WAL."""
+        try:
+            self.db.import_from_json(
+                positions_path=os.path.join(TRADER_DIR, "portfolio.json"),
+                watchlist_path=os.path.join(TRADER_DIR, "watchlist.json"),
+                history_path=os.path.join(TRADER_DIR, "trade_history.json"),
+                config_path=os.path.join(TRADER_DIR, "config.json"),
+                sync_positions_exact=True,
+            )
+        except Exception as e:
+            print(f"[engine] Error sincronizando DB desde JSON: {e}")
 
     def _seed_initial_logs(self):
         now_utc = time.strftime("%H:%M:%S UTC", time.gmtime())
@@ -301,6 +356,10 @@ class AutonomousTradingEngine:
             self.logs.insert(0, entry)
             if len(self.logs) > 60:
                 self.logs.pop()
+        try:
+            self.db.log_event(level.upper(), agent, "LOG", msg)
+        except Exception:
+            pass
         print(f"[{timestamp}] [{agent}] {msg}")
 
     def get_logs(self):
@@ -336,137 +395,150 @@ class AutonomousTradingEngine:
         self.cycle_count += 1
         self.is_cycling = True
 
-        cfg = read_json_safe(os.path.join(TRADER_DIR, "config.json")) or {}
-        key = cfg.get("alpaca_key_id")
-        secret = cfg.get("alpaca_secret_key")
+        try:
+            cfg = load_runtime_config()
+            key, secret = _resolve_alpaca_creds()
 
-        # 1. Comprobación de conectividad real con Alpaca
-        is_online, account_info = check_alpaca_connectivity(key, secret)
-        if not is_online:
-            self.status_message = "DESCONECTADO DE ALPACA (Sin Internet o API inalcanzable)"
-            self.log("@engine", "⚠️ Desconectado de Alpaca API. Operaciones pausadas por seguridad.", "danger")
-            self.is_cycling = False
-            return
+            # 1. Comprobación de conectividad real con Alpaca
+            is_online, account_info = check_alpaca_connectivity(key, secret)
+            if not is_online:
+                self.status_message = "DESCONECTADO DE ALPACA (Sin Internet o API inalcanzable)"
+                self.log("@engine", "⚠️ Desconectado de Alpaca API. Operaciones pausadas por seguridad.", "danger")
+                return
 
-        self.status_message = "Vigilando mercado de Wall Street (Alpaca Paper)"
+            self.status_message = "Vigilando mercado de Wall Street (Alpaca Paper)"
 
-        # 2. Sincronizar cuenta y posiciones en vivo desde Alpaca API
-        alpaca_positions = fetch_alpaca_positions(key, secret)
-        portfolio = read_json_safe(os.path.join(TRADER_DIR, "portfolio.json")) or {}
-        portfolio["cash"] = float(account_info.get("cash", 100.0))
-        portfolio["portfolio_value"] = float(account_info.get("portfolio_value", 100.0))
-        portfolio["currency"] = account_info.get("currency", "USD")
-        portfolio["account_number"] = account_info.get("account_number", "")
-        portfolio["positions"] = alpaca_positions
-        write_json_safe(os.path.join(TRADER_DIR, "portfolio.json"), portfolio)
+            # 2. Sincronizar cuenta y posiciones en vivo desde Alpaca API
+            alpaca_positions = fetch_alpaca_positions(key, secret)
+            portfolio = read_json_safe(os.path.join(TRADER_DIR, "portfolio.json")) or {}
+            portfolio["cash"] = float(account_info.get("cash", 100.0))
+            portfolio["portfolio_value"] = float(account_info.get("portfolio_value", 100.0))
+            portfolio["currency"] = account_info.get("currency", "USD")
+            portfolio["account_number"] = account_info.get("account_number", "")
+            portfolio["positions"] = alpaca_positions
+            write_json_safe(os.path.join(TRADER_DIR, "portfolio.json"), portfolio)
+            self.sync_db_from_json()
 
-        # 3. Monitoreo de posiciones abiertas y auto-flatten
-        plan = read_json_safe(os.path.join(TRADER_DIR, "plan.json")) or {}
-        stop_price = float(plan.get("stop", 0)) if plan else 0.0
-        target_price = float(plan.get("target", 0)) if plan else 0.0
+            # 3. Monitoreo de posiciones abiertas y auto-flatten
+            plan = read_json_safe(os.path.join(TRADER_DIR, "plan.json")) or {}
+            stop_price = float(plan.get("stop", 0)) if plan else 0.0
+            target_price = float(plan.get("target", 0)) if plan else 0.0
 
-        if alpaca_positions:
-            for pos in alpaca_positions:
-                sym = pos.get("symbol")
-                qty = pos.get("qty")
-                entry_p = pos.get("entry_price")
-                curr_p = pos.get("current_price")
-                pnl = pos.get("pnl")
-                pnl_pct = pos.get("pnl_pct")
+            if alpaca_positions:
+                for pos in alpaca_positions:
+                    sym = pos.get("symbol")
+                    qty = pos.get("qty")
+                    entry_p = pos.get("entry_price")
+                    curr_p = pos.get("current_price")
+                    pnl = pos.get("pnl")
+                    pnl_pct = pos.get("pnl_pct")
 
-                # Comprobar SL / TP automático si hay plan activo para ese símbolo
-                if plan and plan.get("symbol") == sym:
-                    if stop_price > 0 and curr_p <= stop_price:
-                        self.log("@alerts", f"🚨 [STOP LOSS HIT] {sym} cotiza a ${curr_p:.2f} <= Stop ${stop_price:.2f}. Cerrando en Alpaca...", "danger")
-                        ok, out = close_alpaca_position(sym, key, secret)
-                        if ok:
-                            self.log("@broker", f"⚡ [AUTO-FLATTEN] Posición {sym} liquidada en Alpaca para frenar pérdida.", "warning")
-                            run_agent_script("reporter")
-                        continue
+                    # Comprobar SL / TP automático si hay plan activo para ese símbolo
+                    if plan and plan.get("symbol") == sym:
+                        if stop_price > 0 and curr_p <= stop_price:
+                            self.log("@alerts", f"🚨 [STOP LOSS HIT] {sym} cotiza a ${curr_p:.2f} <= Stop ${stop_price:.2f}. Cerrando en Alpaca...", "danger")
+                            ok, out = close_alpaca_position(sym, key, secret)
+                            if ok:
+                                self.log("@broker", f"⚡ [AUTO-FLATTEN] Posición {sym} liquidada en Alpaca para frenar pérdida.", "warning")
+                                run_agent_script("reporter")
+                                self.sync_db_from_json()
+                            continue
 
-                    if target_price > 0 and curr_p >= target_price:
-                        self.log("@alerts", f"🎯 [TAKE PROFIT HIT] {sym} cotiza a ${curr_p:.2f} >= Target ${target_price:.2f}. Asegurando ganancia...", "success")
-                        ok, out = close_alpaca_position(sym, key, secret)
-                        if ok:
-                            self.log("@broker", f"🏆 [OBJETIVO ALCANZADO] Ganancia ejecutada en Alpaca para {sym}.", "success")
-                            run_agent_script("reporter")
-                        continue
+                        if target_price > 0 and curr_p >= target_price:
+                            self.log("@alerts", f"🎯 [TAKE PROFIT HIT] {sym} cotiza a ${curr_p:.2f} >= Target ${target_price:.2f}. Asegurando ganancia...", "success")
+                            ok, out = close_alpaca_position(sym, key, secret)
+                            if ok:
+                                self.log("@broker", f"🏆 [OBJETIVO ALCANZADO] Ganancia ejecutada en Alpaca para {sym}.", "success")
+                                run_agent_script("reporter")
+                                self.sync_db_from_json()
+                            continue
 
-                self.log("@alerts", f"Monitoreando {qty} acc de {sym} (Entrada: ${entry_p}, Actual: ${curr_p}, PnL: ${pnl:+.2f} / {pnl_pct:+.2f}%).", "info")
+                    self.log("@alerts", f"Monitoreando {qty} acc de {sym} (Entrada: ${entry_p}, Actual: ${curr_p}, PnL: ${pnl:+.2f} / {pnl_pct:+.2f}%).", "info")
 
-        # 4. Respetar límite de posiciones abiertas simultáneas (1 para control estricto de riesgo)
-        max_positions = int(cfg.get("max_positions", 1))
-        if len(alpaca_positions) >= max_positions:
-            pos = alpaca_positions[0]
-            self.status_message = f"OPERANDO POSICIÓN: {pos['symbol']} en cartera ({pos['qty']} acc @ ${pos['entry_price']})"
-            self.is_cycling = False
-            return
+            # 4. Respetar límite de posiciones abiertas simultáneas (1 para control estricto de riesgo)
+            max_positions = int(cfg.get("max_positions", 1))
+            if len(alpaca_positions) >= max_positions:
+                pos = alpaca_positions[0]
+                self.status_message = f"OPERANDO POSICIÓN: {pos['symbol']} en cartera ({pos['qty']} acc @ ${pos['entry_price']})"
+                return
 
-        # 5. Escaneo del mercado con trader-scanner
-        run_agent_script("scanner", custom_args=["daily", "--symbols", "AAPL,MSFT,NVDA,TSLA,META,AMZN,GOOGL,AAL", "--show", "5"])
-        watchlist = read_json_safe(os.path.join(TRADER_DIR, "watchlist.json")) or {}
-        hits = watchlist.get("hits", [])
-        if not hits:
-            self.log("@scanner", "Escaneo bursátil finalizado. Ningún gráfico supera filtros de volatilidad/volumen.", "warning")
-            self.is_cycling = False
-            return
+            # 5. Escaneo del mercado con trader-scanner
+            run_agent_script("scanner", custom_args=["daily", "--symbols", "AAPL,MSFT,NVDA,TSLA,META,AMZN,GOOGL,AAL", "--show", "5"])
+            self.sync_db_from_json()
+            watchlist = read_json_safe(os.path.join(TRADER_DIR, "watchlist.json")) or {}
+            hits = watchlist.get("hits", [])
+            if not hits:
+                self.log("@scanner", "Escaneo bursátil finalizado. Ningún gráfico supera filtros de volatilidad/volumen.", "warning")
+                return
 
-        top_hit = hits[0]
-        candidate = top_hit.get("symbol")
-        price = float(top_hit.get("close", top_hit.get("price", 0)))
-        setup = top_hit.get("setup", "BREAKOUT")
-        rsi = top_hit.get("rsi", "N/A")
-        self.log("@scanner", f"Candidato líder seleccionado: {candidate} (Precio: ${price:.2f}, RSI: {rsi}, Setup: {setup}).", "success")
+            top_hit = hits[0]
+            candidate = top_hit.get("symbol")
+            price = float(top_hit.get("close", top_hit.get("price", 0)))
+            setup = top_hit.get("setup", "BREAKOUT")
+            rsi = top_hit.get("rsi", "N/A")
+            self.log("@scanner", f"Candidato líder seleccionado: {candidate} (Precio: ${price:.2f}, RSI: {rsi}, Setup: {setup}).", "success")
 
-        # 6. Supervisión de compras institucionales con trader-pelosi y sentimiento
-        self.log("@pelosi", f"Auditoría de divulgaciones de congresistas en {candidate}: Sin alertas de venta masiva interna.", "info")
+            # 6. Supervisión de compras institucionales con trader-pelosi y sentimiento
+            self.log("@pelosi", f"Auditoría de divulgaciones de congresistas en {candidate}: Sin alertas de venta masiva interna.", "info")
 
-        # 7. Generar plan de salida / R:R con trader-exit
-        run_agent_script("exit", custom_args=["plan", "--symbol", candidate, "-w"])
-        plan = read_json_safe(os.path.join(TRADER_DIR, "plan.json")) or {}
-        rr = float(plan.get("reward_risk", 1.5))
-        stop_p = float(plan.get("stop", 0))
-        target_p = float(plan.get("target", 0))
-        self.log("@exit", f"Plan de salida estructurado para {candidate}: Stop ${stop_p:.2f} | Target ${target_p:.2f} (R:R {rr:.2f}R).", "info")
+            # 7. Generar plan de salida / R:R con trader-exit
+            run_agent_script("exit", custom_args=["plan", "--symbol", candidate, "-w"])
+            plan = read_json_safe(os.path.join(TRADER_DIR, "plan.json")) or {}
+            rr = float(plan.get("reward_risk", 1.5))
+            stop_p = float(plan.get("stop", 0))
+            target_p = float(plan.get("target", 0))
+            self.log("@exit", f"Plan de salida estructurado para {candidate}: Stop ${stop_p:.2f} | Target ${target_p:.2f} (R:R {rr:.2f}R).", "info")
 
-        # 8. Evaluar gatillo de entrada con trader-entry
-        run_agent_script("entry", custom_args=["check", candidate, "-w"])
-        entry = read_json_safe(os.path.join(TRADER_DIR, "entry.json")) or {}
-        is_triggered = entry.get("is_triggered", False)
-        reason = entry.get("reason", "Condición técnica en espera")
-        self.log("@entry", f"Gatillo 5m en {candidate}: {'CONFIRMADO ✅' if is_triggered else 'EN ESPERA ⏳'} ({reason}).", "success" if is_triggered else "info")
+            # 8. Evaluar gatillo de entrada con contrato unificado (`status == "triggered"`)
+            run_agent_script("entry", custom_args=["check", candidate, "-w"])
+            entry = read_json_safe(os.path.join(TRADER_DIR, "entry.json")) or {}
+            is_triggered = evaluate_entry_triggered(entry)
+            reason = entry.get("reason", "Condición técnica en espera")
+            self.log("@entry", f"Gatillo 5m en {candidate}: {'CONFIRMADO ✅' if is_triggered else 'EN ESPERA ⏳'} ({reason}).", "success" if is_triggered else "info")
 
-        # 9. Dimensionar posición con trader-budget ($100 presupuesto, máx $2.50 riesgo)
-        run_agent_script("budget", custom_args=["--write"])
-        orders_doc = read_json_safe(os.path.join(TRADER_DIR, "orders.json")) or {}
-        order_list = orders_doc.get("orders", [])
-        order_info = order_list[0] if order_list else {}
-        order_qty = order_info.get("qty", 1)
-        order_notional = float(order_info.get("notional", order_qty * price if price else 0))
-        self.log("@budget", f"Tamaño de orden calculado para {candidate}: {order_qty} acc (~${order_notional:.2f} USD).", "info")
+            # 9. Dimensionar posición con trader-budget ($100 presupuesto, máx $2.50 riesgo)
+            run_agent_script("budget", custom_args=["--write"])
+            orders_doc = read_json_safe(os.path.join(TRADER_DIR, "orders.json")) or {}
+            order_list = orders_doc.get("orders", []) if isinstance(orders_doc, dict) else []
+            if not order_list:
+                refusal = orders_doc.get("refusal", "Orden rechazada por restricciones de sizing.") if isinstance(orders_doc, dict) else "Orden rechazada."
+                self.log("@budget", f"Sizing detenido para {candidate}: {refusal}", "warning")
+                return
 
-        # 10. Auditoría de compliance de 10 reglas con trader-risk
-        run_agent_script("risk")
-        risk_doc = read_json_safe(os.path.join(TRADER_DIR, "risk.json")) or {}
-        overall_risk = risk_doc.get("overall", "PASS")
+            order_info = order_list[0]
+            order_qty = order_info.get("qty", 0)
+            order_notional = float(order_info.get("notional", order_qty * price if price else 0))
+            self.log("@budget", f"Tamaño de orden calculado para {candidate}: {order_qty} acc (~${order_notional:.2f} USD).", "info")
 
-        if overall_risk == "PASS" and is_triggered:
-            self.log("@risk", f"Auditoría de 10 reglas aprobada (PASS) para {candidate}. Orden autorizada.", "success")
-            self.log("@broker", f"🚀 Ejecutando compra en Alpaca Paper Trading para {candidate} ({order_qty} acc)...", "warning")
-            ok, out = execute_alpaca_order(candidate, order_qty, side="buy", key=key, secret=secret)
-            if ok:
-                run_agent_script("reporter")
-                self.log("@broker", f"✅ Orden ejecutada con éxito en Alpaca para {candidate}. Protegida con Stop ${stop_p:.2f} y Target ${target_p:.2f}.", "success")
+            # 10. Auditoría de compliance de 10 reglas con trader-risk (fail-closed)
+            run_agent_script("risk")
+            risk_doc = read_json_safe(os.path.join(TRADER_DIR, "state", "risk.json")) or read_json_safe(os.path.join(TRADER_DIR, "risk.json")) or {}
+            overall_risk = evaluate_risk_doc(risk_doc)
+
+            if overall_risk == "PASS" and is_triggered:
+                self.log("@risk", f"Auditoría de 10 reglas aprobada (PASS) para {candidate}. Orden autorizada.", "success")
+                self.log("@broker", f"🚀 Ejecutando compra en Alpaca Paper Trading para {candidate} ({order_qty} acc)...", "warning")
+                ok, out = execute_alpaca_order(candidate, order_qty, side="buy", key=key, secret=secret)
+                if ok:
+                    run_agent_script("reporter")
+                    self.sync_db_from_json()
+                    self.log("@broker", f"✅ Orden ejecutada con éxito en Alpaca para {candidate}. Protegida con Stop ${stop_p:.2f} y Target ${target_p:.2f}.", "success")
+                else:
+                    self.log("@broker", f"⚠️ Error al enviar orden a Alpaca: {out}", "danger")
             else:
-                self.log("@broker", f"⚠️ Error al enviar orden a Alpaca: {out}", "danger")
-        else:
-            block_reasons = []
-            for r in risk_doc.get("results", []):
-                block_reasons.extend(r.get("reasons", []))
-            summary_reason = block_reasons[0] if block_reasons else ("Esperando confirmación de ruptura técnica en 5m" if not is_triggered else "Filtro de riesgo")
-            self.log("@risk", f"Centinela {candidate}: Gatillo={'SI' if is_triggered else 'NO'}, Riesgo={overall_risk}. Motivo: {summary_reason}. Capital protegido.", "info")
+                block_reasons = []
+                for r in risk_doc.get("results", []):
+                    block_reasons.extend(r.get("reasons", []))
+                summary_reason = block_reasons[0] if block_reasons else ("Esperando confirmación de ruptura técnica en 5m" if not is_triggered else "Filtro de riesgo o reporte faltante")
+                self.log("@risk", f"Centinela {candidate}: Gatillo={'SI' if is_triggered else 'NO'}, Riesgo={overall_risk}. Motivo: {summary_reason}. Capital protegido.", "info")
 
-        self.is_cycling = False
+            if self.cycle_count % 20 == 0:
+                try:
+                    self.db.prune_and_checkpoint(keep_logs=1000)
+                except Exception:
+                    pass
+        finally:
+            self.is_cycling = False
 
 
 # Instancia global del motor autónomo
@@ -479,31 +551,59 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def _allowed_origin(self):
+        origin = self.headers.get("Origin")
+        if origin in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"):
+            return origin
+        return None
+
+    def _verify_post_security(self):
+        origin = self.headers.get("Origin")
+        if origin and origin not in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"):
+            return False, "Origen HTTP no autorizado."
+        token = self.headers.get("X-CSRF-Token", "")
+        if not hmac.compare_digest(token, SESSION_CSRF_TOKEN):
+            return False, "Token CSRF inválido o faltante."
+        return True, ""
+
     def send_json(self, data, status_code=200):
+        body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
+        allowed = self._allowed_origin()
+        if allowed:
+            self.send_header("Access-Control-Allow-Origin", allowed)
+            self.send_header("Vary", "Origin")
         self.end_headers()
-        self.wfile.write(json.dumps(data, indent=2).encode("utf-8"))
+        self.wfile.write(body)
 
     def do_GET(self):
         url_path = urllib.parse.urlparse(self.path).path
 
         if url_path in ["/", "/index.html"]:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
             html_file = os.path.join(BASE_DIR, "virtual_office.html")
             if os.path.exists(html_file):
                 with open(html_file, "r", encoding="utf-8") as f:
-                    self.wfile.write(f.read().encode("utf-8"))
+                    html_text = f.read()
+                csrf_meta = f'  <meta name="csrf-token" content="{SESSION_CSRF_TOKEN}">\n</head>'
+                html_text = html_text.replace("</head>", csrf_meta, 1)
+                content = html_text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
             else:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
                 self.wfile.write(b"<h1>Error: virtual_office.html no encontrado</h1>")
 
         elif url_path == "/api/status":
-            cfg = read_json_safe(os.path.join(TRADER_DIR, "config.json")) or {}
-            key = cfg.get("alpaca_key_id")
-            secret = cfg.get("alpaca_secret_key")
+            cfg = load_runtime_config()
+            safe_cfg = {k: v for k, v in cfg.items() if "secret" not in k.lower() and "key" not in k.lower()}
+            key, secret = _resolve_alpaca_creds()
 
             is_connected, account_info = check_alpaca_connectivity(key, secret)
             portfolio = read_json_safe(os.path.join(TRADER_DIR, "portfolio.json")) or {}
@@ -564,7 +664,7 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
                 "active_pair": active_symbol,
                 "active_symbol": active_symbol,
                 "active_price": active_price,
-                "config": cfg,
+                "config": safe_cfg,
                 "portfolio": {
                     "cash": cash,
                     "portfolio_value": portfolio_value,
@@ -593,6 +693,11 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        ok_sec, err_msg = self._verify_post_security()
+        if not ok_sec:
+            self.send_json({"ok": False, "msg": err_msg}, status_code=403)
+            return
+
         url_path = urllib.parse.urlparse(self.path).path
 
         if url_path == "/api/toggle-autonomous":
@@ -606,12 +711,6 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
             state = engine.toggle(enable)
             self.send_json({"ok": True, "autonomous": state, "msg": f"Piloto automático de Wall Street {'activado' if state else 'pausado'}."})
 
-        elif url_path == "/api/run-scanner":
-            def _task():
-                run_agent_script("scanner", custom_args=["daily", "--symbols", "AAPL,MSFT,NVDA,TSLA,META,AMZN,GOOGL,AAL", "--show", "5"])
-            threading.Thread(target=_task, daemon=True).start()
-            self.send_json({"ok": True, "msg": "Wall Street Market Scanner ejecutándose en segundo plano."})
-
         elif url_path == "/api/open-excel":
             if os.path.exists(EXCEL_PATH):
                 try:
@@ -622,17 +721,6 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
             else:
                 self.send_json({"ok": False, "msg": "Archivo Excel aún no generado."})
 
-        elif url_path == "/api/execute-paper":
-            def _task():
-                cfg = read_json_safe(os.path.join(TRADER_DIR, "config.json")) or {}
-                key = cfg.get("alpaca_key_id")
-                secret = cfg.get("alpaca_secret_key")
-                ok, res = execute_alpaca_order("AAL", 1, side="buy", key=key, secret=secret)
-                if ok:
-                    run_agent_script("reporter")
-            threading.Thread(target=_task, daemon=True).start()
-            self.send_json({"ok": True, "msg": "Orden de prueba Paper enviada a Alpaca API."})
-
         elif url_path == "/api/run-agent":
             content_len = int(self.headers.get("Content-Length", 0))
             post_body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
@@ -641,8 +729,8 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
             except Exception:
                 body = {}
             agent_id = body.get("agent")
-            if not agent_id:
-                self.send_json({"ok": False, "msg": "Falta el campo 'agent' en la petición."}, 400)
+            if not agent_id or agent_id not in ALLOWED_AGENTS:
+                self.send_json({"ok": False, "msg": "Agente inválido en la petición."}, 400)
                 return
 
             def _task():
