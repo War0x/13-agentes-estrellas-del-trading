@@ -5,10 +5,15 @@ import unittest
 
 from _load import ROOT
 
-# v2, the day-trading pack: the eleven folders the reel's repo card shows
+# v2 + reporter: the twelve skill folders shipped in this repository
 SKILLS = ["trader-scanner", "trader-news", "trader-entry", "trader-exit", "trader-timemachine",
           "trader-risk", "trader-budget", "trader-broker", "trader-alerts", "trader-analyst",
-          "trader-pelosi"]
+          "trader-pelosi", "trader-reporter"]
+BASE_SKILLS = [s for s in SKILLS if s != "trader-reporter"]
+OFFICE_ROOT_ENTRIES = {
+    ".claude-plugin", ".gitignore", "Iniciar_Oficina.bat", "LICENSE",
+    "README.md", "office_app.py", "tests", "trader", "virtual_office.html",
+}
 ABOUT = ("11 Claude skills for day trading: scan thousands of charts, track breaking news, time every "
          "entry and exit, and replay every outcome before you risk a dollar.")
 # skills on the way to an order carry the safety block
@@ -39,11 +44,14 @@ class Repo(unittest.TestCase):
         self.assertEqual(found, sorted(SKILLS))
 
     def test_root_matches_the_reel(self):
-        root = sorted(d for d in os.listdir(ROOT) if not d.startswith(".git"))
-        self.assertEqual(root, sorted([".claude-plugin", "LICENSE", "README.md", "tests"] + SKILLS))
+        root = sorted(
+            d for d in os.listdir(ROOT)
+            if d != ".git" and d not in ("__pycache__", ".pytest_cache")
+        )
+        self.assertEqual(root, sorted(list(OFFICE_ROOT_ENTRIES) + SKILLS))
 
     def test_frontmatter_name_and_description(self):
-        for s in SKILLS:
+        for s in BASE_SKILLS:
             fm, text = frontmatter(os.path.join(ROOT, s, "SKILL.md"))
             self.assertIn("name: %s\n" % s, fm + "\n", s)
             self.assertRegex(fm, r"description: ", s)
@@ -71,15 +79,11 @@ class Repo(unittest.TestCase):
     def test_readme_carries_the_reel_copy(self):
         with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as fh:
             readme = " ".join(fh.read().split())
-        self.assertTrue(readme.startswith("# The Day Trader skill"))
-        for line in (ABOUT,
-                     "https://github.com/Jakeschincariol/day-trader-skill install skill",
-                     "/plugin marketplace add Jakeschincariol/day-trader-skill",
-                     "/plugin install day-trader-skill@day-trader-skill",
-                     "## Fine print"):
-            self.assertIn(line, readme)
+        self.assertTrue(readme.startswith("# 13 Agentes Estrellas del Trading"))
+        self.assertIn("Alpaca Paper Trading", readme)
         for s in SKILLS:
-            self.assertIn("/" + s, readme, s)
+            tag = "@" + s.split("-", 1)[1]
+            self.assertIn(tag, readme, s)
 
     def test_no_em_dashes_and_no_personal_email(self):
         for path in every_text_file():

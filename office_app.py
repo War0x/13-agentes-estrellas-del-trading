@@ -16,9 +16,9 @@ import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 import webbrowser
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
@@ -30,24 +30,17 @@ ALLOWED_AGENTS = {
     "timemachine", "budget", "risk", "broker", "alerts", "reporter",
 }
 
+from trader.common import get_http_client, load_json_safe, write_json_atomic
 from trader.db import TradingDB
 
 # Cache para cotizaciones bursátiles de Yahoo Finance / Stooq
 _TICKER_CACHE = {"timestamp": 0, "data": []}
+_TICKER_LOCK = threading.Lock()
 _CACHE_TTL = 10.0  # segundos
 
 DEFAULT_SYMBOLS = ["AAPL", "NVDA", "TSLA", "META", "MSFT", "AMZN", "GOOGL", "AAL", "SPY", "QQQ"]
 
-
-def read_json_safe(path):
-    """Lee un archivo JSON de forma segura sin lanzar excepciones."""
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return None
-    return None
+read_json_safe = load_json_safe
 
 
 def load_runtime_config():
@@ -91,75 +84,72 @@ def evaluate_risk_doc(risk_doc):
         return "BLOCK"
     return "PASS" if (block_count == 0 and pass_count > 0) else "BLOCK"
 
+
 def write_json_safe(path, data):
     """Escribe un archivo JSON de forma atómica y segura."""
     try:
-        temp_path = path + ".tmp"
-        with open(temp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        os.replace(temp_path, path)
+        write_json_atomic(path, data)
         return True
     except Exception:
         return False
 
+
 def check_alpaca_connectivity(key=None, secret=None):
     """Verifica la conectividad real con los servidores de Alpaca Paper Trading."""
     key, secret = _resolve_alpaca_creds(key, secret)
-    
+
     if not key or not secret or key.startswith("YOUR_"):
         return False, None
-    
+
     try:
-        req = urllib.request.Request(
+        data = get_http_client().get_json(
             "https://paper-api.alpaca.markets/v2/account",
-            headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret, "User-Agent": "DayTraderSwarm/1.0"}
+            headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret, "User-Agent": "DayTraderSwarm/1.0"},
+            timeout=4.0,
         )
-        with urllib.request.urlopen(req, timeout=4) as res:
-            if res.status == 200:
-                data = json.loads(res.read().decode("utf-8"))
-                return True, data
+        return True, data
     except Exception:
         pass
     return False, None
 
+
 def fetch_alpaca_positions(key=None, secret=None):
     """Consulta las posiciones abiertas en vivo directamente desde Alpaca API."""
     key, secret = _resolve_alpaca_creds(key, secret)
-    
+
     if not key or not secret:
         return []
 
     try:
-        req = urllib.request.Request(
+        raw_positions = get_http_client().get_json(
             "https://paper-api.alpaca.markets/v2/positions",
-            headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret, "User-Agent": "DayTraderSwarm/1.0"}
+            headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret, "User-Agent": "DayTraderSwarm/1.0"},
+            timeout=4.0,
         )
-        with urllib.request.urlopen(req, timeout=4) as res:
-            if res.status == 200:
-                raw_positions = json.loads(res.read().decode("utf-8"))
-                parsed = []
-                for p in raw_positions:
-                    sym = p.get("symbol")
-                    qty = float(p.get("qty", 0))
-                    entry_p = float(p.get("avg_entry_price", 0))
-                    curr_p = float(p.get("current_price", entry_p))
-                    unrealized_pl = float(p.get("unrealized_pl", 0))
-                    unrealized_plpc = float(p.get("unrealized_plpc", 0)) * 100.0
-                    parsed.append({
-                        "symbol": sym,
-                        "qty": qty,
-                        "entry_price": entry_p,
-                        "current_price": curr_p,
-                        "pnl": round(unrealized_pl, 2),
-                        "pnl_pct": round(unrealized_plpc, 2),
-                        "market_value": round(float(p.get("market_value", curr_p * qty)), 2),
-                        "side": p.get("side", "long").upper(),
-                        "order_id": p.get("asset_id", "")
-                    })
-                return parsed
+        parsed = []
+        for p in raw_positions:
+            sym = p.get("symbol")
+            qty = float(p.get("qty", 0))
+            entry_p = float(p.get("avg_entry_price", 0))
+            curr_p = float(p.get("current_price", entry_p))
+            unrealized_pl = float(p.get("unrealized_pl", 0))
+            unrealized_plpc = float(p.get("unrealized_plpc", 0)) * 100.0
+            parsed.append({
+                "symbol": sym,
+                "qty": qty,
+                "entry_price": entry_p,
+                "current_price": curr_p,
+                "pnl": round(unrealized_pl, 2),
+                "pnl_pct": round(unrealized_plpc, 2),
+                "market_value": round(float(p.get("market_value", curr_p * qty)), 2),
+                "side": p.get("side", "long").upper(),
+                "order_id": p.get("asset_id", "")
+            })
+        return parsed
     except Exception:
         pass
     return []
+
 
 def execute_alpaca_order(symbol, qty, side="buy", key=None, secret=None):
     """Envía una orden de mercado a Alpaca Paper Trading."""
@@ -175,23 +165,22 @@ def execute_alpaca_order(symbol, qty, side="buy", key=None, secret=None):
         "type": "market",
         "time_in_force": "day"
     }
-    req = urllib.request.Request(
-        "https://paper-api.alpaca.markets/v2/orders",
-        data=json.dumps(order_data).encode("utf-8"),
-        headers={
-            "APCA-API-KEY-ID": key,
-            "APCA-API-SECRET-KEY": secret,
-            "Content-Type": "application/json",
-            "User-Agent": "DayTraderSwarm/1.0"
-        },
-        method="POST"
-    )
     try:
-        with urllib.request.urlopen(req, timeout=6) as res:
-            data = json.loads(res.read().decode("utf-8"))
-            return True, data
+        data = get_http_client().post_json(
+            "https://paper-api.alpaca.markets/v2/orders",
+            payload=order_data,
+            headers={
+                "APCA-API-KEY-ID": key,
+                "APCA-API-SECRET-KEY": secret,
+                "User-Agent": "DayTraderSwarm/1.0"
+            },
+            timeout=6.0,
+            method="POST",
+        )
+        return True, data
     except Exception as e:
         return False, str(e)
+
 
 def close_alpaca_position(symbol, key=None, secret=None):
     """Cierra / liquida una posición abierta inmediatamente en Alpaca Paper."""
@@ -200,59 +189,73 @@ def close_alpaca_position(symbol, key=None, secret=None):
     if not key or not secret:
         return False, "Faltan credenciales de Alpaca"
 
-    req = urllib.request.Request(
-        f"https://paper-api.alpaca.markets/v2/positions/{symbol.upper()}",
-        headers={
-            "APCA-API-KEY-ID": key,
-            "APCA-API-SECRET-KEY": secret,
-            "User-Agent": "DayTraderSwarm/1.0"
-        },
-        method="DELETE"
-    )
     try:
-        with urllib.request.urlopen(req, timeout=6) as res:
-            data = json.loads(res.read().decode("utf-8"))
-            return True, data
+        data = get_http_client().post_json(
+            f"https://paper-api.alpaca.markets/v2/positions/{symbol.upper()}",
+            headers={
+                "APCA-API-KEY-ID": key,
+                "APCA-API-SECRET-KEY": secret,
+                "User-Agent": "DayTraderSwarm/1.0"
+            },
+            timeout=6.0,
+            method="DELETE",
+        )
+        return True, data
     except Exception as e:
         return False, str(e)
 
+
+def _fetch_single_yahoo_ticker(sym):
+    url = f"https://query2.finance.yahoo.com/v8/finance/chart/{sym}?interval=1d&range=2d"
+    try:
+        raw = get_http_client().get_json(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            timeout=3.0,
+        )
+        meta = raw["chart"]["result"][0]["meta"]
+        price = float(meta.get("regularMarketPrice", 0.0))
+        prev = float(meta.get("chartPreviousClose", meta.get("previousClose", price)))
+        chg = round(((price - prev) / prev) * 100.0, 2) if prev else 0.0
+        vol = int(meta.get("regularMarketVolume", 0))
+        return {
+            "symbol": sym,
+            "price": price,
+            "change_pct": chg,
+            "volume": vol
+        }
+    except Exception:
+        return None
+
+
 def fetch_stock_tickers(symbols=None):
-    """Obtiene cotizaciones bursátiles reales de Wall Street desde Yahoo Finance (Cero Mocks)."""
-    global _TICKER_CACHE
+    """Obtiene cotizaciones bursátiles reales en paralelo desde Yahoo Finance (Cero Mocks)."""
     now = time.time()
-    if now - _TICKER_CACHE["timestamp"] < _CACHE_TTL and _TICKER_CACHE["data"]:
-        return _TICKER_CACHE["data"]
+    with _TICKER_LOCK:
+        if now - _TICKER_CACHE["timestamp"] < _CACHE_TTL and _TICKER_CACHE["data"]:
+            return list(_TICKER_CACHE["data"])
 
-    sym_list = symbols or DEFAULT_SYMBOLS
-    tickers = []
-    for sym in sym_list:
-        url = f"https://query2.finance.yahoo.com/v8/finance/chart/{sym}?interval=1d&range=2d"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-        try:
-            with urllib.request.urlopen(req, timeout=3) as res:
-                raw = json.loads(res.read().decode("utf-8"))
-                meta = raw["chart"]["result"][0]["meta"]
-                price = float(meta.get("regularMarketPrice", 0.0))
-                prev = float(meta.get("chartPreviousClose", meta.get("previousClose", price)))
-                chg = round(((price - prev) / prev) * 100.0, 2) if prev else 0.0
-                vol = int(meta.get("regularMarketVolume", 0))
-                tickers.append({
-                    "symbol": sym,
-                    "price": price,
-                    "change_pct": chg,
-                    "volume": vol
-                })
-        except Exception:
-            continue
+    sym_list = list(symbols or DEFAULT_SYMBOLS)
+    results_by_sym = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(sym_list) or 1)) as executor:
+        future_map = {executor.submit(_fetch_single_yahoo_ticker, sym): sym for sym in sym_list}
+        for future in as_completed(future_map):
+            sym = future_map[future]
+            try:
+                item = future.result()
+                if item:
+                    results_by_sym[sym] = item
+            except Exception:
+                pass
 
-    if tickers:
-        _TICKER_CACHE["data"] = tickers
-        _TICKER_CACHE["timestamp"] = now
-        return tickers
-
-    # Si hay fallo momentáneo pero caché reciente (< 30s), devolverla
-    if _TICKER_CACHE["data"] and (now - _TICKER_CACHE["timestamp"] < 30.0):
-        return _TICKER_CACHE["data"]
+    tickers = [results_by_sym[s] for s in sym_list if s in results_by_sym]
+    with _TICKER_LOCK:
+        if tickers:
+            _TICKER_CACHE["data"] = tickers
+            _TICKER_CACHE["timestamp"] = time.time()
+            return list(tickers)
+        if _TICKER_CACHE["data"] and (time.time() - _TICKER_CACHE["timestamp"] < 30.0):
+            return list(_TICKER_CACHE["data"])
 
     # CERO MOCKS: Si no hay internet o la API falla, devolver lista vacía
     return []
@@ -611,6 +614,11 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
             orders = read_json_safe(os.path.join(TRADER_DIR, "orders.json")) or {}
             history = read_json_safe(os.path.join(TRADER_DIR, "trade_history.json")) or []
             watchlist = read_json_safe(os.path.join(TRADER_DIR, "watchlist.json")) or {}
+            entry_doc = read_json_safe(os.path.join(TRADER_DIR, "entry.json")) or {}
+            risk_doc = read_json_safe(os.path.join(TRADER_DIR, "state", "risk.json")) or {}
+            tm_doc = read_json_safe(os.path.join(TRADER_DIR, "timemachine.json")) or {}
+            alerts_doc = read_json_safe(os.path.join(TRADER_DIR, "alerts.json")) or {}
+            pelosi_doc = read_json_safe(os.path.join(TRADER_DIR, "state", "pelosi.json")) or {}
 
             # Obtener cotizaciones reales en vivo de Wall Street
             tickers = fetch_stock_tickers()
@@ -674,7 +682,16 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
                 "positions": positions,
                 "watchlist": watchlist,
                 "plan": plan,
+                "entry": entry_doc,
                 "orders": orders,
+                "risk": risk_doc,
+                "timemachine": {
+                    "symbol": tm_doc.get("symbol"),
+                    "simulations": tm_doc.get("simulations"),
+                    "results": tm_doc.get("results", {}),
+                },
+                "alerts": alerts_doc,
+                "pelosi": pelosi_doc,
                 "history": history,
                 "tickers": tickers,
                 "logs": engine.get_logs(),
@@ -744,9 +761,9 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
 
 
 def start_server():
-    """Inicia el servidor HTTP de la Oficina Virtual de Wall Street en el puerto 8765."""
+    """Inicia el servidor HTTP multihilo de la Oficina Virtual de Wall Street en el puerto 8765."""
     server_address = ("127.0.0.1", PORT)
-    httpd = HTTPServer(server_address, DayTraderOfficeHandler)
+    httpd = ThreadingHTTPServer(server_address, DayTraderOfficeHandler)
     print(f"[OK] Servidor Wall Street Virtual Office corriendo en: http://127.0.0.1:{PORT}")
     httpd.serve_forever()
 

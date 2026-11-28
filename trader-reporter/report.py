@@ -14,19 +14,17 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
-TRADER_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "trader")
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import load_json_safe
+
+TRADER_DIR = os.path.join(BASE_DIR, "trader")
 DEFAULT_EXCEL_PATH = os.path.join(TRADER_DIR, "Resumen_Ejecutivo_Trading.xlsx")
-HISTORY_LOG_PATH = os.path.join(TRADER_DIR, "trade_history.json")
+DEFAULT_HISTORY_PATH = os.path.join(TRADER_DIR, "trade_history.json")
 
-
-def load_json(filepath):
-    if os.path.exists(filepath):
-        try:
-            with open(filepath, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return None
-    return None
+load_json = load_json_safe
 
 
 def ensure_history_updated():

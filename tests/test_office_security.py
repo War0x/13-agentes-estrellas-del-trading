@@ -24,7 +24,7 @@ class TestDaytraderPhase1Security(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.port = 8780
-        cls.server = day_office.HTTPServer(("127.0.0.1", cls.port), day_office.DayTraderOfficeHandler)
+        cls.server = day_office.ThreadingHTTPServer(("127.0.0.1", cls.port), day_office.DayTraderOfficeHandler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         time.sleep(0.25)
@@ -159,6 +159,29 @@ class TestDaytraderPhase1Security(unittest.TestCase):
                 self.assertEqual(db.get_portfolio_summary()["total_trades"], 2)
             finally:
                 db.close_all()
+
+    def test_parallel_yahoo_tickers_order_and_zero_mock_fallback(self):
+        from unittest.mock import patch
+        with day_office._TICKER_LOCK:
+            day_office._TICKER_CACHE["timestamp"] = 0
+            day_office._TICKER_CACHE["data"] = []
+
+        def fake_fetch(sym):
+            if sym == "FAIL":
+                return None
+            return {"symbol": sym, "price": 100.0, "change_pct": 1.5, "volume": 1000}
+
+        with patch.object(day_office, "_fetch_single_yahoo_ticker", side_effect=fake_fetch):
+            res = day_office.fetch_stock_tickers(["AAPL", "FAIL", "NVDA"])
+            self.assertEqual([t["symbol"] for t in res], ["AAPL", "NVDA"])
+
+        with day_office._TICKER_LOCK:
+            day_office._TICKER_CACHE["timestamp"] = 0
+            day_office._TICKER_CACHE["data"] = []
+
+        with patch.object(day_office, "_fetch_single_yahoo_ticker", return_value=None):
+            res_offline = day_office.fetch_stock_tickers(["AAPL", "NVDA"])
+            self.assertEqual(res_offline, [])
 
 
 if __name__ == "__main__":

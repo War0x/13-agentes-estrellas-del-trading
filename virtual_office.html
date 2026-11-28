@@ -1228,13 +1228,80 @@
       });
     }
 
+    let lastStatusData = null;
+
+    function formatAgentTelemetry(agent, data) {
+      if (!data) return agent.out;
+      try {
+        switch (agent.id) {
+          case "scanner": {
+            const hits = (data.watchlist && data.watchlist.hits) || [];
+            if (!hits.length) return "Escaneo NYSE/NASDAQ sin candidatos activos en watchlist.";
+            return "Watchlist (" + hits.length + " hits):\n" + hits.slice(0, 4).map(h =>
+              `${h.symbol}: $${h.close ?? h.price ?? "?"} | Setup: ${h.setup || "N/A"}`
+            ).join("\n");
+          }
+          case "pelosi": {
+            const rows = (data.pelosi && (data.pelosi.trades || data.pelosi.filings)) || [];
+            if (!rows.length) return `Monitoreo STOCK Act activo.\nSin divulgaciones recientes en cartera (${data.active_symbol || "NVDA"}).`;
+            return "Últimas divulgaciones Congreso:\n" + rows.slice(0, 3).map(r => `${r.ticker || r.symbol || "?"}: ${r.representative || r.filer || "Congresista"} (${r.type || r.tx || "N/A"})`).join("\n");
+          }
+          case "entry": {
+            const e = data.entry || {};
+            if (!e.symbol) return agent.out;
+            const trig = (String(e.status || "").toLowerCase() === "triggered") || Boolean(e.is_triggered);
+            return `Ticker: ${e.symbol}\nGatillo: ${trig ? "TRIGGERED" : (e.status || "WAITING")}\nPrecio: $${e.price ?? "?"} | Nivel: $${e.level ?? "?"}\nMotivo: ${e.reason || "N/A"}`;
+          }
+          case "exit": {
+            const p = data.plan || {};
+            if (!p.symbol) return agent.out;
+            return `Plan Bracket (${p.symbol}):\nEntrada: $${p.entry ?? "?"} | Stop: $${p.stop ?? "?"}\nTarget: $${p.target ?? "?"} | R:R: ${p.reward_risk ?? "?"}x`;
+          }
+          case "timemachine": {
+            const tm = data.timemachine || {};
+            const r = tm.results || {};
+            if (!tm.symbol) return agent.out;
+            return `Monte Carlo (${tm.symbol}, ${tm.simulations || 0} rutas):\nWin Rate: ${r.win_rate_pct ?? "?"}% | EV: ${r.expected_value_r ?? "?"}R\n${r.verdict || ""}`;
+          }
+          case "budget": {
+            const o = data.orders || {};
+            const list = o.orders || [];
+            if (!list.length) return o.refusal ? `Sizing detenido: ${o.refusal}` : agent.out;
+            const ord = list[0];
+            return `Orden calculada (${ord.symbol}):\nQty: ${ord.qty} acc | Nocional: $${ord.notional ?? "?"} USD\nEfectivo disponible: $${Number(data.cash ?? 0).toFixed(2)} USD`;
+          }
+          case "risk": {
+            const rk = data.risk || {};
+            if (rk.block === undefined && !rk.overall) return agent.out;
+            return `Auditoría Alpaca Risk:\nPass: ${rk.pass ?? 0} | Block: ${rk.block ?? 0}\nDictamen: ${(rk.block === 0 && (rk.pass || 0) > 0) || rk.overall === "PASS" ? "PASS" : "BLOCK"}`;
+          }
+          case "broker": {
+            const pos = data.positions || [];
+            return `Broker: ${data.mode || "ALPACA PAPER"}\nConectado: ${data.connected ? "SI" : "NO"}\nPosiciones abiertas: ${pos.length}\nValor cartera: $${Number(data.portfolio_value ?? data.cash ?? 0).toFixed(2)}`;
+          }
+          case "alerts": {
+            const pos = data.positions || [];
+            if (!pos.length) return `Centinela activo en ${data.active_symbol || "NVDA"}.\nSin posiciones abiertas bajo monitoreo SL/TP.`;
+            return pos.map(p => `${p.symbol}: ${p.qty} acc | Entrada $${p.entry_price} | Actual $${p.current_price} | PnL $${p.pnl}`).join("\n");
+          }
+          case "reporter": {
+            return `Equity: $${Number(data.portfolio_value ?? 0).toFixed(2)} USD\nCash: $${Number(data.cash ?? 0).toFixed(2)} USD\nTrades en historial: ${data.total_trades ?? 0}\nExcel generado: ${data.excel_exists ? "SI" : "NO"}`;
+          }
+          default:
+            return agent.out;
+        }
+      } catch (err) {
+        return agent.out;
+      }
+    }
+
     function openDrawer(agent) {
       currentAgent = agent;
       document.getElementById("drawer-avatar").innerText = agent.icon;
       document.getElementById("drawer-name").innerText = agent.name;
       document.getElementById("drawer-tag").innerText = agent.tag;
       document.getElementById("drawer-desc").innerText = agent.desc;
-      document.getElementById("drawer-output").innerText = agent.out;
+      document.getElementById("drawer-output").innerText = formatAgentTelemetry(agent, lastStatusData);
       document.getElementById("profile-drawer").classList.add("open");
     }
 
@@ -1481,6 +1548,10 @@
       fetch("/api/status")
         .then(r => r.json())
         .then(data => {
+          lastStatusData = data;
+          if (currentAgent && document.getElementById("profile-drawer").classList.contains("open")) {
+            document.getElementById("drawer-output").innerText = formatAgentTelemetry(currentAgent, lastStatusData);
+          }
           const banner = document.getElementById("network-alert-banner");
           const opBadge = document.getElementById("main-operating-badge");
           const opLabel = document.getElementById("main-operating-label");
