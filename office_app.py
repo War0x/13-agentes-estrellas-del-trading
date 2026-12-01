@@ -31,7 +31,14 @@ ALLOWED_AGENTS = {
     "timemachine", "budget", "risk", "broker", "alerts", "reporter",
 }
 
-from trader.common import get_http_client, load_json_safe, write_json_atomic
+from trader.common import (
+    get_http_client,
+    is_interactive_desktop,
+    load_json_safe,
+    prepare_excel_action,
+    resolve_safe_xlsx_path,
+    write_json_atomic,
+)
 from trader.db import TradingDB
 
 # Cache para cotizaciones bursátiles de Yahoo Finance / Stooq
@@ -787,17 +794,27 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "tickers": tickers})
 
         elif url_path == "/api/export-excel":
+            parsed_url = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed_url.query)
+            req_file = qs.get("file", [""])[0].strip() if "file" in qs else ""
             try:
-                written_path = _generate_daytrader_excel()
+                if req_file:
+                    resolved = resolve_safe_xlsx_path(TRADER_DIR, req_file)
+                    written_path = resolved if resolved else _generate_daytrader_excel()
+                else:
+                    written_path = _generate_daytrader_excel()
                 with open(written_path, "rb") as fh:
                     content = fh.read()
                 filename = os.path.basename(written_path)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(content)))
                 self.end_headers()
                 self.wfile.write(content)
+            except ValueError as e:
+                self.send_json({"ok": False, "msg": str(e)}, status_code=400)
             except Exception as e:
                 self.send_json({"ok": False, "msg": f"Error al exportar Excel: {str(e)}"}, status_code=500)
 
@@ -832,23 +849,13 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
                 return
 
             if os.path.exists(written_path):
-                filename = os.path.basename(written_path)
-                locked_copy = os.path.abspath(written_path) != os.path.abspath(EXCEL_PATH)
-                try:
-                    os.startfile(written_path)
-                    msg = (
-                        f"El archivo principal estaba abierto; se genero y abrio copia actualizada: {filename}"
-                        if locked_copy
-                        else f"Archivo Excel actualizado y abierto: {filename}"
-                    )
-                    self.send_json({"ok": True, "path": filename, "download_url": "/api/export-excel", "msg": msg})
-                except Exception as e:
-                    self.send_json({
-                        "ok": False,
-                        "path": filename,
-                        "download_url": "/api/export-excel",
-                        "msg": f"Excel generado ({filename}), error al abrir aplicacion local: {str(e)}",
-                    })
+                payload = prepare_excel_action(
+                    written_path,
+                    EXCEL_PATH,
+                    interactive=is_interactive_desktop(),
+                    open_fn=getattr(os, "startfile", None),
+                )
+                self.send_json(payload)
             else:
                 self.send_json({"ok": False, "msg": "No se pudo generar el archivo Excel."})
 
@@ -894,6 +901,9 @@ def start_server(httpd=None):
 
 def launch_window():
     """Abre la ventana de la oficina en Chrome o Edge en modo standalone app."""
+    if not is_interactive_desktop():
+        print(f"[INFO] Entorno aislado/sin escritorio interactivo: abre http://127.0.0.1:{PORT} en tu navegador.")
+        return
     time.sleep(1.2)
     url = f"http://127.0.0.1:{PORT}"
 

@@ -134,6 +134,7 @@ class TestDaytraderReporterAndExport(unittest.TestCase):
         try:
             with patch.object(day_office, "TRADER_DIR", self.trader_dir), \
                  patch.object(day_office, "EXCEL_PATH", self.excel_path), \
+                 patch.object(day_office, "is_interactive_desktop", return_value=True, create=True), \
                  patch.object(day_office.os, "startfile", side_effect=fake_startfile, create=True):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 conn.request("GET", "/")
@@ -152,6 +153,7 @@ class TestDaytraderReporterAndExport(unittest.TestCase):
                 data = json.loads(r_open.read().decode("utf-8"))
                 self.assertEqual(r_open.status, 200)
                 self.assertTrue(data.get("ok"), f"Expected open-excel ok=True, got: {data}")
+                self.assertTrue(data.get("opened_locally"), f"Expected opened_locally=True, got: {data}")
                 self.assertTrue(opened, "Expected os.startfile to be called on generated workbook")
                 self.assertTrue(opened[0].endswith(".xlsx"))
                 self.assertTrue(os.path.exists(opened[0]))
@@ -163,6 +165,65 @@ class TestDaytraderReporterAndExport(unittest.TestCase):
                 self.assertEqual(r_dl.status, 200)
                 self.assertIn("spreadsheetml.sheet", r_dl.getheader("Content-Type", ""))
                 self.assertTrue(body.startswith(b"PK"), "Expected valid .xlsx ZIP stream")
+                conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_open_excel_isolated_desktop_skips_startfile_and_downloads_exact_file(self):
+        from trader import common as day_common
+
+        self.assertTrue(
+            hasattr(day_common, "is_interactive_desktop"),
+            "Expected trader.common.is_interactive_desktop helper",
+        )
+        with patch.object(day_common, "get_windows_desktop_info", return_value=("WinSta0", "Default")):
+            self.assertTrue(day_common.is_interactive_desktop())
+        with patch.object(day_common, "get_windows_desktop_info", return_value=("WinSta0", "exebox-HIDDEN")):
+            self.assertFalse(day_common.is_interactive_desktop())
+
+        server = day_office.ThreadingHTTPServer(("127.0.0.1", 0), day_office.DayTraderOfficeHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        opened = []
+
+        try:
+            with patch.object(day_office, "TRADER_DIR", self.trader_dir), \
+                 patch.object(day_office, "EXCEL_PATH", self.excel_path), \
+                 patch.object(day_office, "is_interactive_desktop", return_value=False, create=True), \
+                 patch.object(day_office.os, "startfile", side_effect=opened.append, create=True):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("GET", "/")
+                html = conn.getresponse().read().decode("utf-8")
+                token = re.search(r'<meta name="csrf-token" content="([^"]+)"', html).group(1)
+
+                conn.request(
+                    "POST",
+                    "/api/open-excel",
+                    body=b"{}",
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": token},
+                )
+                r_open = conn.getresponse()
+                data = json.loads(r_open.read().decode("utf-8"))
+                self.assertEqual(r_open.status, 200)
+                self.assertTrue(data.get("ok"), f"Expected ok=True, got: {data}")
+                self.assertIs(data.get("opened_locally"), False, f"Expected opened_locally=False, got: {data}")
+                self.assertEqual(opened, [], "os.startfile MUST NOT run inside isolated/hidden desktops")
+                dl_url = data.get("download_url", "")
+                self.assertTrue(dl_url.startswith("/api/export-excel?file="), f"Expected file download URL, got: {dl_url}")
+
+                conn.request("GET", dl_url)
+                r_dl = conn.getresponse()
+                body = r_dl.read()
+                self.assertEqual(r_dl.status, 200)
+                self.assertIn("spreadsheetml.sheet", r_dl.getheader("Content-Type", ""))
+                self.assertTrue(body.startswith(b"PK"))
+
+                conn.request("GET", "/api/export-excel?file=..\\config.json")
+                r_bad = conn.getresponse()
+                r_bad.read()
+                self.assertEqual(r_bad.status, 400)
                 conn.close()
         finally:
             server.shutdown()

@@ -1659,35 +1659,60 @@
         });
     }
 
-    function showToast(msg) {
+    function showToast(msg, downloadUrl, downloadFilename) {
       let t = document.getElementById("toast");
       if (!t) {
         t = document.createElement("div");
         t.id = "toast";
-        t.style.cssText = "position:fixed; bottom:24px; right:24px; background:#0f172a; border:1px solid #22c55e; color:#22c55e; padding:10px 18px; border-radius:10px; font-size:12px; font-weight:700; box-shadow:0 10px 25px rgba(0,0,0,0.7); z-index:9999; backdrop-filter:blur(10px); transition:all 0.3s ease;";
+        t.style.cssText = "position:fixed; bottom:24px; right:24px; max-width:440px; background:#0f172a; border:1px solid #22c55e; color:#22c55e; padding:10px 16px; border-radius:10px; font-size:12px; font-weight:700; box-shadow:0 10px 25px rgba(0,0,0,0.7); z-index:9999; backdrop-filter:blur(10px); transition:all 0.3s ease; display:flex; align-items:center; gap:10px;";
         document.body.appendChild(t);
       }
-      t.innerText = msg;
-      t.style.display = "block";
+      t.innerHTML = "";
+      const span = document.createElement("span");
+      span.style.flex = "1";
+      span.innerText = msg;
+      t.appendChild(span);
+
+      if (downloadUrl) {
+        const a = document.createElement("a");
+        a.href = downloadUrl;
+        if (downloadFilename) a.download = downloadFilename;
+        a.innerText = "Descargar (.xlsx)";
+        a.style.cssText = "color:#0f172a; background:#22c55e; padding:4px 10px; border-radius:6px; text-decoration:none; font-weight:800; white-space:nowrap;";
+        t.appendChild(a);
+      }
+
+      t.style.display = "flex";
       t.style.opacity = "1";
-      setTimeout(() => {
+      clearTimeout(window.__dayToastTimer);
+      window.__dayToastTimer = setTimeout(() => {
         t.style.opacity = "0";
         setTimeout(() => { t.style.display = "none"; }, 300);
-      }, 2500);
+      }, downloadUrl ? 7000 : 2500);
+    }
+
+    function triggerExcelDownload(url, filename) {
+      const link = document.createElement("a");
+      link.href = url;
+      if (filename) link.download = filename;
+      link.style.display = "none";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
     }
 
     async function openExcel() {
       try {
         const r = await postWithCsrf("/api/open-excel", {});
         const data = await r.json();
-        if (!data.ok && data.download_url) {
-          alert((data.msg || "No se pudo abrir Excel localmente.") + "\nSe descargará el archivo Excel.");
-          window.location.href = data.download_url;
+        if (data.download_url && (!data.ok || data.opened_locally === false)) {
+          triggerExcelDownload(data.download_url, data.path);
+          showToast(data.msg || "Excel listo para descargar.", data.download_url, data.path);
           return;
         }
-        alert(data.msg || "Excel generado.");
+        showToast(data.msg || "Excel generado.", data.download_url, data.path);
       } catch (err) {
-        alert("Error al exportar Excel: " + (err && err.message ? err.message : "Conexión rechazada"));
+        showToast("Error al exportar Excel: " + (err && err.message ? err.message : "Conexion rechazada"));
       }
     }
 
