@@ -83,6 +83,7 @@
       align-items: center;
       gap: 6px;
       transition: all 0.2s ease;
+      text-decoration: none;
     }
     .btn-excel { background: #107c41; color: #fff; box-shadow: 0 4px 12px rgba(16, 124, 65, 0.3); }
     .btn-excel:hover { background: #0b5c30; transform: translateY(-1px); }
@@ -959,7 +960,7 @@
           <span class="btn-auto-dot" id="btn-auto-dot"></span>
           <span id="btn-auto-text">⚡ PILOTO: ACTIVO</span>
         </button>
-        <button class="btn btn-excel" onclick="openExcel()">📊 Abrir Excel</button>
+        <button class="btn btn-excel" onclick="openExcel()" title="Actualizar y abrir resumen ejecutivo en Excel (.xlsx)">📊 Abrir Excel</button>
       </div>
     </div>
 
@@ -1328,19 +1329,45 @@
       return headers;
     }
 
+    async function refreshCsrfToken() {
+      const resp = await fetch("/", { cache: "no-store" });
+      if (!resp.ok) return null;
+      const html = await resp.text();
+      const match = html.match(/<meta\s+name=["']csrf-token["']\s+content=["']([^"']+)["']/i);
+      if (!match) return null;
+      const meta = document.querySelector('meta[name="csrf-token"]');
+      if (meta) meta.content = match[1];
+      return match[1];
+    }
+
+    async function postWithCsrf(url, payload) {
+      const sendReq = () => fetch(url, {
+        method: "POST",
+        headers: getCsrfHeaders(),
+        body: JSON.stringify(payload || {})
+      });
+      let resp = await sendReq();
+      if (resp.status === 403) {
+        const fresh = await refreshCsrfToken();
+        if (fresh) {
+          resp = await sendReq();
+        }
+      }
+      return resp;
+    }
+
     // CONTROL DEL MOTOR AUTÓNOMO
-    function toggleAutonomous() {
-      fetch("/api/toggle-autonomous", { method: "POST", headers: getCsrfHeaders(), body: "{}" })
-        .then(r => r.json())
-        .then(data => {
-          updateAutonomousButton(data.autonomous);
-          showToast(data.msg);
-          setTimeout(refreshStatus, 300);
-        })
-        .catch(err => {
-          console.error("Error toggling autonomous engine:", err);
-          showToast("⚠️ Error al cambiar modo autónomo");
-        });
+    async function toggleAutonomous() {
+      try {
+        const r = await postWithCsrf("/api/toggle-autonomous", {});
+        const data = await r.json();
+        updateAutonomousButton(data.autonomous);
+        showToast(data.msg);
+        setTimeout(refreshStatus, 300);
+      } catch (err) {
+        console.error("Error toggling autonomous engine:", err);
+        showToast("⚠️ Error al cambiar modo autónomo");
+      }
     }
 
     function updateAutonomousButton(isAuto) {
@@ -1649,23 +1676,30 @@
       }, 2500);
     }
 
-    function openExcel() {
-      fetch("/api/open-excel", { method: "POST", headers: getCsrfHeaders(), body: "{}" })
-        .then(r => r.json())
-        .then(data => alert(data.msg))
-        .catch(e => alert("Abriendo Excel..."));
+    async function openExcel() {
+      try {
+        const r = await postWithCsrf("/api/open-excel", {});
+        const data = await r.json();
+        if (!data.ok && data.download_url) {
+          alert((data.msg || "No se pudo abrir Excel localmente.") + "\nSe descargará el archivo Excel.");
+          window.location.href = data.download_url;
+          return;
+        }
+        alert(data.msg || "Excel generado.");
+      } catch (err) {
+        alert("Error al exportar Excel: " + (err && err.message ? err.message : "Conexión rechazada"));
+      }
     }
 
-    function triggerAgentRun() {
+    async function triggerAgentRun() {
       if (currentAgent) {
-        fetch("/api/run-agent", {
-          method: "POST",
-          headers: getCsrfHeaders(),
-          body: JSON.stringify({ agent: currentAgent.id })
-        })
-          .then(r => r.json())
-          .then(data => showToast(data.msg || `Comando ejecutado para ${currentAgent.name}`))
-          .catch(() => showToast(`⚠️ Error ejecutando ${currentAgent.name}`));
+        try {
+          const r = await postWithCsrf("/api/run-agent", { agent: currentAgent.id });
+          const data = await r.json();
+          showToast(data.msg || `Comando ejecutado para ${currentAgent.name}`);
+        } catch (err) {
+          showToast(`⚠️ Error ejecutando ${currentAgent.name}`);
+        }
       }
     }
 

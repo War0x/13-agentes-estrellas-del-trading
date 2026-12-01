@@ -18,32 +18,46 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from trader.common import load_json_safe
+from trader.common import load_json_safe, save_workbook_atomic, write_json_atomic
 
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 DEFAULT_EXCEL_PATH = os.path.join(TRADER_DIR, "Resumen_Ejecutivo_Trading.xlsx")
 DEFAULT_HISTORY_PATH = os.path.join(TRADER_DIR, "trade_history.json")
+HISTORY_LOG_PATH = DEFAULT_HISTORY_PATH
 
 load_json = load_json_safe
 
 
-def ensure_history_updated():
-    """Consolida las ordenes de orders.json, plan.json, risk.json y broker.json en trade_history.json."""
-    os.makedirs(TRADER_DIR, exist_ok=True)
-    history = []
-    if os.path.exists(HISTORY_LOG_PATH):
-        try:
-            with open(HISTORY_LOG_PATH, "r", encoding="utf-8") as f:
-                history = json.load(f)
-        except Exception:
-            history = []
+def _safe_float(value, default=0.0):
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
-    plan = load_json(os.path.join(TRADER_DIR, "plan.json"))
-    orders_data = load_json(os.path.join(TRADER_DIR, "orders.json"))
-    risk_data = load_json(os.path.join(TRADER_DIR, "state", "risk.json"))
-    broker_data = load_json(os.path.join(TRADER_DIR, "state", "broker.json"))
-    portfolio = load_json(os.path.join(TRADER_DIR, "portfolio.json"))
-    config = load_json(os.path.join(TRADER_DIR, "config.json")) or {}
+
+def _safe_str(value, default=""):
+    if value is None:
+        return default
+    return str(value)
+
+
+def ensure_history_updated(history_path=None, trader_dir=None):
+    """Consolida las ordenes de orders.json, plan.json, risk.json y broker.json en trade_history.json."""
+    tdir = trader_dir or TRADER_DIR
+    hpath = history_path or os.path.join(tdir, "trade_history.json")
+    if hpath == os.path.join(TRADER_DIR, "trade_history.json") and DEFAULT_HISTORY_PATH != HISTORY_LOG_PATH:
+        hpath = DEFAULT_HISTORY_PATH
+    os.makedirs(tdir, exist_ok=True)
+    raw_history = load_json(hpath, default=[])
+    history = list(raw_history) if isinstance(raw_history, list) else []
+
+    plan = load_json(os.path.join(tdir, "plan.json"))
+    orders_data = load_json(os.path.join(tdir, "orders.json"))
+    risk_data = load_json(os.path.join(tdir, "state", "risk.json"))
+    broker_data = load_json(os.path.join(tdir, "state", "broker.json"))
+    config = load_json(os.path.join(tdir, "config.json")) or {}
 
     paper_mode = config.get("paper", True)
     mode_str = "PAPER TRADING" if paper_mode else "LIVE"
@@ -52,17 +66,20 @@ def ensure_history_updated():
     if orders_data and "orders" in orders_data and orders_data["orders"]:
         created_at = orders_data.get("created_at", datetime.now().isoformat())
         for order in orders_data["orders"]:
-            symbol = order.get("symbol", "N/A").upper()
-            side = order.get("side", "buy").upper()
-            qty = float(order.get("qty", 0))
-            order_type = order.get("type", "market")
-            plan_info = order.get("plan", {})
-            entry = float(plan_info.get("entry", plan.get("entry", 0.0) if plan else 0.0))
-            stop = float(plan_info.get("stop", plan.get("stop", 0.0) if plan else 0.0))
-            target = float(plan_info.get("target", plan.get("target", 0.0) if plan else 0.0))
-            risk_usd = float(plan_info.get("max_loss", 0.0))
-            setup = plan_info.get("setup", plan.get("setup", "ORB") if plan else "ORB")
-            why = order.get("why", "")
+            if not isinstance(order, dict):
+                continue
+            symbol = (_safe_str(order.get("symbol"), "N/A") or "N/A").upper()
+            side = (_safe_str(order.get("side"), "buy") or "buy").upper()
+            qty = _safe_float(order.get("qty"), 0.0)
+            order_type = _safe_str(order.get("type"), "market") or "market"
+            plan_info = order.get("plan") if isinstance(order.get("plan"), dict) else {}
+            plan_dict = plan if isinstance(plan, dict) else {}
+            entry = _safe_float(plan_info.get("entry"), _safe_float(plan_dict.get("entry"), 0.0))
+            stop = _safe_float(plan_info.get("stop"), _safe_float(plan_dict.get("stop"), 0.0))
+            target = _safe_float(plan_info.get("target"), _safe_float(plan_dict.get("target"), 0.0))
+            risk_usd = _safe_float(plan_info.get("max_loss"), 0.0)
+            setup = _safe_str(plan_info.get("setup"), _safe_str(plan_dict.get("setup"), "ORB")) or "ORB"
+            why = _safe_str(order.get("why"), "")
 
             # Determinar estado segun riesgo y ejecucion de broker
             status = "PROPOSED (PAPER)" if paper_mode else "PROPOSED"
@@ -115,14 +132,14 @@ def ensure_history_updated():
                     "notes": why
                 })
 
-    elif plan and "symbol" in plan:
+    elif plan and isinstance(plan, dict) and "symbol" in plan:
         # Si aun no hay orders.json pero ya hay plan.json generado por exit.py
-        symbol = plan.get("symbol", "N/A").upper()
-        entry = float(plan.get("entry", 0.0))
-        stop = float(plan.get("stop", 0.0))
-        target = float(plan.get("target", 0.0))
-        risk_per_share = float(plan.get("risk_per_share", 0.0))
-        setup = plan.get("setup", "ORB")
+        symbol = (_safe_str(plan.get("symbol"), "N/A") or "N/A").upper()
+        entry = _safe_float(plan.get("entry"), 0.0)
+        stop = _safe_float(plan.get("stop"), 0.0)
+        target = _safe_float(plan.get("target"), 0.0)
+        risk_per_share = _safe_float(plan.get("risk_per_share"), 0.0)
+        setup = _safe_str(plan.get("setup"), "ORB") or "ORB"
         entry_time = plan.get("entry_time") or datetime.now().isoformat()
         
         match = next((h for h in history if h.get("symbol") == symbol), None)
@@ -143,15 +160,15 @@ def ensure_history_updated():
                 "notes": f"Plan configurado R:R {plan.get('reward_risk', '1.0')} (Esperando dimensionamiento)"
             })
 
-    with open(HISTORY_LOG_PATH, "w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2)
+    write_json_atomic(hpath, history)
 
     return history
 
 
-def generate_excel(output_path=DEFAULT_EXCEL_PATH):
-    history = ensure_history_updated()
-    config = load_json(os.path.join(TRADER_DIR, "config.json")) or {}
+def generate_excel(output_path=DEFAULT_EXCEL_PATH, history_path=None, trader_dir=None):
+    tdir = trader_dir or TRADER_DIR
+    history = ensure_history_updated(history_path=history_path, trader_dir=tdir)
+    config = load_json(os.path.join(tdir, "config.json")) or {}
 
     wb = Workbook()
     
@@ -202,11 +219,11 @@ def generate_excel(output_path=DEFAULT_EXCEL_PATH):
     ws_kpi["A3"].font = subtitle_font
 
     # Metricas Clave
-    portfolio = load_json(os.path.join(TRADER_DIR, "portfolio.json"))
+    portfolio = load_json(os.path.join(tdir, "portfolio.json"))
     total_ops = len(history)
-    total_risk = sum(h.get("risk_usd", 0) for h in history)
-    symbols = list(set(h.get("symbol") for h in history if h.get("symbol") != "N/A"))
-    cash = portfolio.get("cash", config.get("budget", 5000)) if portfolio else config.get("budget", 5000)
+    total_risk = sum(_safe_float(h.get("risk_usd", 0)) for h in history if isinstance(h, dict))
+    symbols = list(set(_safe_str(h.get("symbol")) for h in history if isinstance(h, dict) and h.get("symbol") not in (None, "", "N/A")))
+    cash = _safe_float(portfolio.get("cash") if portfolio else None, _safe_float(config.get("budget", 5000), 5000.0))
     max_daily_loss = config.get("max_daily_loss_usd", 150)
 
     # Tarjetas KPI (Cards)
@@ -295,7 +312,7 @@ def generate_excel(output_path=DEFAULT_EXCEL_PATH):
             last_setup = next((h.get("setup") for h in reversed(history) if h.get("symbol") == sym), "N/A")
             ws_kpi[f"F{r}"] = sym
             ws_kpi[f"G{r}"] = count
-            ws_kpi[f"H{r}"] = last_setup.upper()
+            ws_kpi[f"H{r}"] = _safe_str(last_setup, "N/A").upper()
             ws_kpi[f"F{r}"].font = bold_cell_font
             ws_kpi[f"G{r}"].font = regular_font
             ws_kpi[f"H{r}"].font = regular_font
@@ -341,26 +358,28 @@ def generate_excel(output_path=DEFAULT_EXCEL_PATH):
 
     row_start = 3
     for idx, h in enumerate(history):
+        if not isinstance(h, dict):
+            continue
         curr_row = row_start + idx
-        entry = h.get("entry", 0.0)
-        stop = h.get("stop", 0.0)
-        target = h.get("target", 0.0)
+        entry = _safe_float(h.get("entry"), 0.0)
+        stop = _safe_float(h.get("stop"), 0.0)
+        target = _safe_float(h.get("target"), 0.0)
         rr = round((target - entry) / (entry - stop), 2) if (entry - stop) > 0 else 1.0
 
         vals = [
-            h.get("created_at", ""),
-            h.get("symbol", ""),
-            h.get("side", ""),
-            h.get("qty", 0),
+            _safe_str(h.get("created_at"), ""),
+            _safe_str(h.get("symbol"), ""),
+            _safe_str(h.get("side"), ""),
+            _safe_float(h.get("qty"), 0.0),
             f"${entry:,.2f}" if entry else "-",
             f"${stop:,.2f}" if stop else "-",
             f"${target:,.2f}" if target else "-",
-            f"${h.get('risk_usd', 0):,.2f}",
+            f"${_safe_float(h.get('risk_usd'), 0.0):,.2f}",
             f"{rr}R",
-            h.get("setup", "").upper(),
-            h.get("status", ""),
-            h.get("mode", ""),
-            h.get("notes", "")
+            _safe_str(h.get("setup"), "").upper(),
+            _safe_str(h.get("status"), ""),
+            _safe_str(h.get("mode"), ""),
+            _safe_str(h.get("notes"), "")
         ]
 
         row_fill = light_blue_fill if idx % 2 == 1 else None
@@ -390,10 +409,9 @@ def generate_excel(output_path=DEFAULT_EXCEL_PATH):
                     max_len = max(max_len, len(val_str))
             sheet.column_dimensions[col_letter].width = max(max_len + 3, 12)
 
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    wb.save(output_path)
-    print(f"Resumen Ejecutivo generado exitosamente en: {output_path}")
-    return output_path
+    written_path = save_workbook_atomic(wb, output_path)
+    print(f"Resumen Ejecutivo generado exitosamente en: {written_path}")
+    return written_path
 
 
 if __name__ == "__main__":

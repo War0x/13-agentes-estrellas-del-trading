@@ -8,6 +8,7 @@ y motor de trading autónomo en segundo plano (Zero-Mock Policy).
 """
 
 import hmac
+import importlib.util
 import json
 import os
 import secrets
@@ -332,11 +333,27 @@ def run_agent_script(agent_id, custom_args=None):
         try:
             res = subprocess.run(cmd, cwd=BASE_DIR, timeout=90, capture_output=True, text=True)
             ok = (res.returncode == 0) or (agent_id == "entry" and res.returncode == 1)
-            msg = res.stdout.strip() if res.stdout else f"Script {os.path.basename(script)} ejecutado."
+            out_text = res.stdout.strip() if res.stdout else ""
+            err_text = res.stderr.strip() if res.stderr else ""
+            msg = out_text or err_text or f"Script {os.path.basename(script)} ejecutado."
             return ok, msg
         except Exception as e:
             return False, f"Error al ejecutar {os.path.basename(script)}: {str(e)}"
     return False, f"Script para @{agent_id} no encontrado en {script}."
+
+
+def _generate_daytrader_excel(output_path=None):
+    """Genera o actualiza el libro Excel ejecutivo de Daytrader sin subprocesos duplicados."""
+    report_path = os.path.join(BASE_DIR, "trader-reporter", "report.py")
+    spec = importlib.util.spec_from_file_location("daytrader_reporter", report_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    target = output_path or EXCEL_PATH
+    return mod.generate_excel(
+        output_path=target,
+        history_path=os.path.join(TRADER_DIR, "trade_history.json"),
+        trader_dir=TRADER_DIR,
+    )
 
 
 class AutonomousTradingEngine:
@@ -769,6 +786,21 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
             tickers = fetch_stock_tickers()
             self.send_json({"ok": True, "tickers": tickers})
 
+        elif url_path == "/api/export-excel":
+            try:
+                written_path = _generate_daytrader_excel()
+                with open(written_path, "rb") as fh:
+                    content = fh.read()
+                filename = os.path.basename(written_path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+            except Exception as e:
+                self.send_json({"ok": False, "msg": f"Error al exportar Excel: {str(e)}"}, status_code=500)
+
         else:
             self.send_response(404)
             self.end_headers()
@@ -793,14 +825,32 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "autonomous": state, "msg": f"Piloto automático de Wall Street {'activado' if state else 'pausado'}."})
 
         elif url_path == "/api/open-excel":
-            if os.path.exists(EXCEL_PATH):
+            try:
+                written_path = _generate_daytrader_excel()
+            except Exception as e:
+                self.send_json({"ok": False, "msg": f"Error al generar Excel: {str(e)}"})
+                return
+
+            if os.path.exists(written_path):
+                filename = os.path.basename(written_path)
+                locked_copy = os.path.abspath(written_path) != os.path.abspath(EXCEL_PATH)
                 try:
-                    os.startfile(EXCEL_PATH)
-                    self.send_json({"ok": True, "msg": "Archivo Excel abierto."})
+                    os.startfile(written_path)
+                    msg = (
+                        f"El archivo principal estaba abierto; se genero y abrio copia actualizada: {filename}"
+                        if locked_copy
+                        else f"Archivo Excel actualizado y abierto: {filename}"
+                    )
+                    self.send_json({"ok": True, "path": filename, "download_url": "/api/export-excel", "msg": msg})
                 except Exception as e:
-                    self.send_json({"ok": False, "msg": f"Error al abrir Excel: {str(e)}"})
+                    self.send_json({
+                        "ok": False,
+                        "path": filename,
+                        "download_url": "/api/export-excel",
+                        "msg": f"Excel generado ({filename}), error al abrir aplicacion local: {str(e)}",
+                    })
             else:
-                self.send_json({"ok": False, "msg": "Archivo Excel aún no generado."})
+                self.send_json({"ok": False, "msg": "No se pudo generar el archivo Excel."})
 
         elif url_path == "/api/run-agent":
             content_len = int(self.headers.get("Content-Length", 0))
@@ -824,10 +874,21 @@ class DayTraderOfficeHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
 
-def start_server():
-    """Inicia el servidor HTTP multihilo de la Oficina Virtual de Wall Street en el puerto 8765."""
+class _SingleInstanceHTTPServer(ThreadingHTTPServer):
+    """Evita doble bind silencioso en Windows cuando el puerto ya esta ocupado."""
+    allow_reuse_address = False
+
+
+def bind_server():
+    """Enlaza el servidor HTTP multihilo en 127.0.0.1:8765 sin reutilizacion silenciosa de puerto."""
     server_address = ("127.0.0.1", PORT)
-    httpd = ThreadingHTTPServer(server_address, DayTraderOfficeHandler)
+    return _SingleInstanceHTTPServer(server_address, DayTraderOfficeHandler)
+
+
+def start_server(httpd=None):
+    """Inicia el servidor HTTP multihilo de la Oficina Virtual de Wall Street en el puerto 8765."""
+    if httpd is None:
+        httpd = bind_server()
     print(f"[OK] Servidor Wall Street Virtual Office corriendo en: http://127.0.0.1:{PORT}")
     httpd.serve_forever()
 
@@ -861,10 +922,17 @@ if __name__ == "__main__":
     print(f"   Puerto local: {PORT} | Broker: Alpaca Paper Trading")
     print("=" * 65)
 
+    try:
+        httpd = bind_server()
+    except OSError:
+        print(f"[INFO] La Oficina Virtual ya esta ejecutandose en: http://127.0.0.1:{PORT}")
+        launch_window()
+        sys.exit(0)
+
     # Iniciar motor autónomo continuo en segundo plano
     engine.start()
 
-    server_thread = threading.Thread(target=start_server, daemon=True)
+    server_thread = threading.Thread(target=start_server, args=(httpd,), daemon=True)
     server_thread.start()
 
     launch_window()
